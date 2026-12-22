@@ -19,7 +19,7 @@ from sklearn.metrics import (
 )
 from sklearn.preprocessing import StandardScaler
 from sqlalchemy import select
-from xgboost import XGBClassifier
+from xgboost.sklearn import XGBClassifier
 
 from finvigil.config import PROJECT_ROOT, settings
 from finvigil.db.models import Account

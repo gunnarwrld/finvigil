@@ -8,7 +8,7 @@ from typing import Literal
 from ml.features import extract_account_features
 from ml.train import train_and_register_model
 from pydantic import BaseModel, Field
-from xgboost import XGBClassifier
+from xgboost.sklearn import XGBClassifier
 
 from finvigil.config import settings
 from finvigil.db.session import session_scope
