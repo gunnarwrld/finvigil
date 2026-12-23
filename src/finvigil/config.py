@@ -2,13 +2,27 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+# Documented local-dev demo Bearer tokens. Staging and production must not boot with these.
+DEFAULT_DEMO_AUTH_TOKENS_JSON = (
+    '{"tok-nordea-aml-lead-991": "officer:anna.lindqvist@nordea.example", '
+    '"tok-bbva-compliance-442": "officer:carlos.vega@bbva.example"}'
+)
+DEMO_BEARER_TOKENS = frozenset(
+    {
+        "tok-nordea-aml-lead-991",
+        "tok-bbva-compliance-442",
+    }
+)
+HARDENED_ENVIRONMENTS = frozenset({"staging", "production"})
 
 
 class Settings(BaseSettings):
@@ -74,7 +88,7 @@ class Settings(BaseSettings):
     # Authentication for Human-in-the-Loop Approval Endpoint
     # Maps Bearer token -> authenticated compliance officer identity
     auth_tokens_json: str = Field(
-        default='{"tok-nordea-aml-lead-991": "officer:anna.lindqvist@nordea.example", "tok-bbva-compliance-442": "officer:carlos.vega@bbva.example"}',
+        default=DEFAULT_DEMO_AUTH_TOKENS_JSON,
         description="JSON map of valid Bearer tokens to verified compliance officer IDs.",
     )
 
@@ -100,6 +114,38 @@ class Settings(BaseSettings):
     def effective_readonly_url(self) -> str:
         """Return the read-only URL if configured, otherwise fallback to database_url."""
         return self.readonly_database_url or self.database_url
+
+    @model_validator(mode="after")
+    def reject_demo_auth_tokens_in_hardened_environments(self) -> Settings:
+        """Refuse staging/production boot when auth tokens are unset or still demo values."""
+        if self.environment not in HARDENED_ENVIRONMENTS:
+            return self
+
+        raw = (self.auth_tokens_json or "").strip()
+        if not raw:
+            raise ValueError(
+                "FINVIGIL_AUTH_TOKENS_JSON must be set to non-demo tokens in staging and production."
+            )
+
+        try:
+            token_map = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                "FINVIGIL_AUTH_TOKENS_JSON must be valid JSON in staging and production."
+            ) from exc
+
+        if not isinstance(token_map, dict) or not token_map:
+            raise ValueError(
+                "FINVIGIL_AUTH_TOKENS_JSON must be a non-empty JSON object in staging and production."
+            )
+
+        configured_tokens = {str(token) for token in token_map}
+        if configured_tokens & DEMO_BEARER_TOKENS:
+            raise ValueError(
+                "Staging and production refuse default demo Bearer tokens. "
+                "Set FINVIGIL_AUTH_TOKENS_JSON to environment-specific secrets."
+            )
+        return self
 
 
 settings = Settings()
