@@ -74,7 +74,7 @@ curl -s -X POST localhost:8000/v1/investigations \
   -H 'Content-Type: application/json' -d '{"account_id": "4471"}'
 ```
 
-To use a real model, leave out the offline setting and point FinVigil at Ollama or another OpenAI-compatible endpoint, as described in [docs/llm-providers.md](docs/llm-providers.md).
+To use a real model, see [docs/llm-providers.md](docs/llm-providers.md).
 
 ## Tests and CI
 
