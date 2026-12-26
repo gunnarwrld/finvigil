@@ -57,6 +57,7 @@ services:
     container_name: finvigil-api
     environment:
       FINVIGIL_ENVIRONMENT: production
+      FINVIGIL_AUTH_TOKENS_JSON: "${FINVIGIL_AUTH_TOKENS_JSON:?Set FINVIGIL_AUTH_TOKENS_JSON before starting the API}"
       FINVIGIL_ENABLE_FREEZE_ACTIONS: "false"
       FINVIGIL_DATABASE_URL: postgresql+psycopg://finvigil_admin:finvigil_password@postgres:5432/finvigil
       FINVIGIL_READONLY_DATABASE_URL: postgresql+psycopg://finvigil_readonly:finvigil_ro_secret@postgres:5432/finvigil
