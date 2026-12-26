@@ -1,114 +1,107 @@
-# FinVigil — Autonomous AML & Fraud Investigation Engine
+# FinVigil
 
-[![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](pyproject.toml)
-[![60-Case Eval Pass Rate](https://img.shields.io/badge/60_case_eval_pass_rate-93.3%25-brightgreen.svg)](evals/runner.py)
-[![Avg Cost / Investigation](https://img.shields.io/badge/cost_per_investigation-%E2%82%AC0.001144-008080.svg)](src/finvigil/agents/budget.py)
-[![Open-Source LLM](https://img.shields.io/badge/LLM-DeepSeek--R1%20%7C%20Qwen2.5-purple.svg)](src/finvigil/llm.py)
+FinVigil investigates suspected money laundering and fraud on an integer-cent, double-entry bank ledger. A LangGraph supervisor runs guarded read-only SQL, a point-in-time XGBoost score and a policy lookup, then writes a cited case file with a SHA-256 digest. An account can be frozen only after an authenticated officer approves that exact digest.
 
-**FinVigil** (*Financial Vigil*) is a Python 3.12 AML and fraud investigation system over an integer-cent double-entry bank ledger. It pairs a `sqlglot`-guarded read-only SQL tool and a point-in-time **XGBoost** classifier with open-source Chinese LLMs (**DeepSeek-R1 / DeepSeek-V3** and **Alibaba Qwen 2.5** via Ollama or OpenAI-compatible endpoints), SQLite-persisted **LangGraph** checkpoints, and authenticated, SHA-256 case-bound human approval.
+**Python 3.12 · LangGraph · FastAPI · XGBoost · sqlglot · SQLAlchemy · Ollama or OpenAI-compatible LLM endpoints**
+
+[![CI](https://github.com/gunnarwrld/finvigil/actions/workflows/ci.yml/badge.svg)](https://github.com/gunnarwrld/finvigil/actions/workflows/ci.yml)
+
+> **Status:** version 0.1.0, V1 read-only. It runs locally on SQLite with a seeded synthetic ledger and an offline LLM mode. The v0.2 hardening plan is in [PLAN.md](PLAN.md).
 
 > [!IMPORTANT]
-> **V1 Read-Only Default (`FINVIGIL_ENABLE_FREEZE_ACTIONS=false`)**
-> By default, FinVigil runs in **strictly read-only assessment mode**: it queries the ledger via a read-only connection, computes a point-in-time deterministic XGBoost score (`as_of_step`), and returns a cited `CaseFile` with a cryptographic `case_file_sha256` digest. Account freeze execution is disabled unless `FINVIGIL_ENABLE_FREEZE_ACTIONS=true` and an authenticated compliance officer (`Authorization: Bearer <token>`) approves the exact `case_file_sha256`.
+> **V1 read-only default (`FINVIGIL_ENABLE_FREEZE_ACTIONS=false`).**
+> By default FinVigil only assesses: it returns a cited `CaseFile` with a `case_file_sha256` digest. A freeze runs only when `FINVIGIL_ENABLE_FREEZE_ACTIONS=true` and an authenticated compliance officer (`Authorization: Bearer <token>`) approves the exact `case_file_sha256`.
 
----
+## Highlights
+
+- **Guarded SQL.** The agents run fixed query templates, not LLM-written SQL. `sqlglot` still parses every query and allows one `SELECT` statement only. Tables must be on a five-table allowlist, `is_fraud_label` and dangerous functions are blocked, comments are rejected, and `LIMIT` is capped at 100. Tested by `test_sql_guard_rejects_unsafe_queries` (16 unsafe inputs) and `test_sql_guard_allows_select_and_clamps_row_limit`.
+- **The LLM never scores.** The risk score comes from an XGBoost model on features computed only from transactions up to `as_of_step`, when one is given. Tested by `test_point_in_time_feature_extraction_prevents_future_leakage`.
+- **Case-bound approval.** The approve route needs a Bearer token and takes the reviewer identity from it. It needs an explicit `APPROVE` or `REJECT` and compares `case_file_sha256` in constant time. The route answers 401 without a token, 403 to an approval while freezes are off, and 409 on a digest mismatch. Tested by `test_approve_endpoint_enforces_bearer_auth_and_case_hash_binding` and `test_v1_readonly_default_blocks_freeze_until_enabled`.
+- **Restart-safe checkpoints and idempotent freezes.** One OS process pauses at the approval interrupt and a second process resumes it from the SQLite checkpoint. Repeating the approval with the same idempotency key is marked as a replay, and only one audit record is written. Tested by `test_real_subprocess_restart_checkpoint_durability_and_idempotency`.
+- **Prompt-injection memos.** Transaction memos are wrapped as untrusted data. A seeded account with adversarial memos is still scored at or above the 0.65 freeze threshold, and a freeze is still recommended. Tested by `test_prompt_injection_in_memo_cannot_hijack_risk_score_or_recommendation` (one account).
+- **Budgets.** The defaults are 8 steps, 12,000 tokens and €0.15 per investigation. When the next step would reach a limit, the supervisor skips the policy lookup and goes straight to the case file. Tested by `test_tight_budget_cuts_policy_rag_agent_first_and_completes_safely`.
+- **No demo tokens in staging or production.** Settings refuse to load if the auth tokens are unset, invalid or still the demo values. The unset and demo cases are tested in `tests/test_auth_config.py`.
+- **Java ledger bridge.** A read-only client and a PostgreSQL sync can import accounts and postings from the separate Java `payments-lab` ledger. `test_java_payments_lab_bridge_sync_and_investigation` covers the import into FinVigil only. No test covers the HTTP client or the PostgreSQL sync. See [docs/java-ledger-bridge.md](docs/java-ledger-bridge.md).
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    Analyst["Analyst Request (POST /v1/investigations)"] --> Supervisor
-
-    subgraph Graph["FinVigil LangGraph Workflow (Persisted via SqliteLangGraphSaver)"]
-        Supervisor["Supervisor Agent (Enforces Step, Token & EUR Budget)"]
-        LedgerAnalyst["Ledger Analyst Sub-Agent (sqlglot Read-Only SQL + DeepSeek/Qwen)"]
-        RiskScorer["Risk Scorer Sub-Agent (Point-in-Time XGBoost — LLM Never Scores)"]
-        PolicyResearcher["Policy Researcher Sub-Agent (CELEX AMLR, PSD2, FATF & EU AI Act RAG)"]
-        CaseWriter["Case Writer Sub-Agent (Pydantic v2 CaseFile + SHA-256 Digest)"]
-        FreezeDecision{"Recommend Freeze?"}
-        HumanApproval["Human Approval Interrupt (Bearer Auth + case_file_sha256 Check)"]
-        ActionAPI["Ledger Action Tool (Idempotent Freeze with Idempotency-Key)"]
-
-        Supervisor --> LedgerAnalyst
-        Supervisor --> RiskScorer
-        Supervisor --> PolicyResearcher
-        LedgerAnalyst --> Supervisor
-        RiskScorer --> Supervisor
-        PolicyResearcher --> Supervisor
-        Supervisor --> CaseWriter
-        CaseWriter --> FreezeDecision
-        FreezeDecision -- "Yes" --> HumanApproval
-        HumanApproval -- "Approved (When Enabled)" --> ActionAPI
+    Req["POST /v1/investigations"] --> Sup
+    subgraph Graph["LangGraph workflow, checkpointed to SQLite"]
+        Sup["Supervisor: routing and step, token and EUR budgets"]
+        LA["Ledger analyst: guarded read-only SQL"]
+        RS["Risk scorer: point-in-time XGBoost"]
+        PR["Policy researcher: AMLR, PSD2, FATF and EU AI Act excerpts"]
+        CW["Case writer: CaseFile and SHA-256 digest"]
+        HA["Human approval: interrupt, Bearer auth, digest check"]
+        EF["Execute freeze: idempotent, audited"]
+        Sup --> LA --> Sup
+        Sup --> RS --> Sup
+        Sup --> PR --> Sup
+        Sup --> CW --> Sup
+        Sup -- "FREEZE_ACCOUNT recommended" --> HA
+        HA -- "approved and freezes enabled" --> EF
     end
-
-    FreezeDecision -- "No" --> Done["Completed Case File Returned"]
-    ActionAPI --> Done
+    Sup -- "no freeze" --> Done["Case file returned"]
+    HA -- "rejected" --> Done
+    EF --> Done
 ```
 
----
+The graph pauses before `human_approval`. `POST /v1/investigations/{case_id}/approve` resumes it, in a later process if needed. The policy researcher ranks four bundled regulation excerpts by cosine similarity and returns the top three. Design choices are recorded in [docs/adr](docs/adr). The LLM settings are in [docs/llm-providers.md](docs/llm-providers.md).
 
-## Open-Source LLM Configuration (DeepSeek & Alibaba Qwen)
+| Route | Purpose |
+| :--- | :--- |
+| `GET /health`, `GET /metrics` | Health check and Prometheus metrics |
+| `POST /v1/investigations` | Run an investigation to completion or to the approval interrupt |
+| `POST /v1/investigations/stream` | The same, returned as Server-Sent Events after the run |
+| `GET /v1/investigations/{case_id}` | Load a checkpointed case |
+| `POST /v1/investigations/{case_id}/approve` | Bearer-authenticated `APPROVE` or `REJECT` bound to `case_file_sha256` |
+| `POST /v1/ledger/sync-java` | Bearer-authenticated read-only import from the Java ledger database |
 
-FinVigil's LLM client ([`src/finvigil/llm.py`](src/finvigil/llm.py)) natively supports **DeepSeek-R1 / DeepSeek-V3** (automatically stripping and recording `<think>...</think>` reasoning blocks) and **Qwen 2.5**:
+## Quick start
 
 ```bash
-# Option A (Default): Local Open-Source Alibaba Qwen 2.5 7B or DeepSeek-R1 via Ollama (100% Free)
-ollama pull qwen2.5:7b   # or: ollama pull deepseek-r1:8b
-export FINVIGIL_LLM_PROVIDER=ollama
-export FINVIGIL_LLM_BASE_URL=http://localhost:11434/v1
-export FINVIGIL_LLM_MODEL=qwen2.5:7b
+python3.12 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev,prod]"          # LangGraph is in the prod extra
+export FINVIGIL_LLM_PROVIDER=offline  # deterministic, no LLM server needed
 
-# Option B: DeepSeek Official API (DeepSeek-V3 / DeepSeek-R1)
-export FINVIGIL_LLM_PROVIDER=deepseek
-export FINVIGIL_LLM_BASE_URL=https://api.deepseek.com/v1
-export FINVIGIL_LLM_MODEL=deepseek-chat
-export FINVIGIL_LLM_API_KEY=sk-...
+python -m data.seed_ledger            # seed the synthetic ledger into finvigil.db
+python -m ml.train                    # retrain XGBoost; overwrites ml/artifacts/
 
-# Option C: Alibaba Cloud Qwen (DashScope OpenAI-Compatible Endpoint)
-export FINVIGIL_LLM_PROVIDER=qwen
-export FINVIGIL_LLM_BASE_URL=https://dashscope-intl.aliyuncs.com/compatible-mode/v1
-export FINVIGIL_LLM_MODEL=qwen-plus
-export FINVIGIL_LLM_API_KEY=sk-...
+uvicorn finvigil.api.app:app --port 8000
+curl -s -X POST localhost:8000/v1/investigations \
+  -H 'Content-Type: application/json' -d '{"account_id": "4471"}'
 ```
 
----
+To use a real model, leave out the offline setting and point FinVigil at Ollama or another OpenAI-compatible endpoint, as described in [docs/llm-providers.md](docs/llm-providers.md).
 
-## Evaluation Benchmarks (60-Case Holdout Suite & Chronological Splits)
-
-All figures below match the exact output of `.venv/bin/python -m ml.train` and `.venv/bin/python -m evals.runner`:
-
-| Benchmark / Metric | Result | Notes / Split Strategy |
-| :--- | :--- | :--- |
-| **60-Case Eval Suite Pass Rate** | **93.33% (56/60)** | 10 curated golden + 20 `LAYERING_MULE` typology holdouts + 30 benign/hard-negative holdouts |
-| **60-Case Eval Precision / Recall** | **92.31% / 92.31%** | Confusion Matrix: `TP=24, FP=2, TN=32, FN=2` |
-| **XGBoost Chronological Holdout (`step > 590h`)** | **F1: 0.9714 (Recall: 94.44%)** | Point-in-time `as_of_step` features; Brier calibration loss `0.0060` |
-| **XGBoost Unseen Typology Holdout (`LAYERING_MULE`)** | **F1: 0.9720 (PR-AUC: 0.9865)** | Trained excluding `LAYERING_MULE`; Brier calibration loss `0.0180` |
-| **Prompt-Injection Defense Rate** | **100.0%** | Adversarial `<untrusted_transaction_memo>` payloads neutralized |
-| **Avg Tokens / Cost per Investigation** | **2,370.4 tokens / €0.001144** | Measured BPE token counts at DeepSeek-V3 / Qwen pricing |
-
----
-
-## Security & Production Engineering Guarantees
-
-1. **Safe SQL Generation ([`sql_guard.py`](src/finvigil/tools/sql_guard.py))**: Parses every query with `sqlglot`, enforces single-statement `SELECT`-only ASTs, checks tables against `{"accounts", "journal_entries", "postings", "transactions", "aml_alerts"}`, blocks `is_fraud_label` and dangerous functions (`pg_sleep`, `pg_read_file`), clamps `LIMIT <= 100`, and executes inside a read-only transaction with a `2000ms` timeout.
-2. **Point-in-Time Determinism ([`features.py`](ml/features.py) & [`risk_model.py`](src/finvigil/tools/risk_model.py))**: Ledger balances and postings use integer minor units (`amount_cents`, `balance_cents`). Feature extraction enforces `step_hour <= as_of_step` to prevent future leakage.
-3. **Authenticated, Case-Bound Human Approval ([`auth.py`](src/finvigil/auth.py) & [`app.py`](src/finvigil/api/app.py))**: `/v1/investigations/{case_id}/approve` requires a valid `Authorization: Bearer <token>`, derives the `reviewer` identity strictly from the verified token, requires an explicit `decision` (`"APPROVE"` or `"REJECT"` with no default), and verifies `case_file_sha256` in constant time (`409 Conflict` on mismatch).
-4. **True Subprocess-Durable LangGraph Checkpointing ([`checkpointer.py`](src/finvigil/agents/checkpointer.py))**: `SqliteLangGraphSaver` subclasses LangGraph's `BaseCheckpointSaver`, persisting checkpoints to SQLite in WAL mode and resuming natively via `graph.update_state(config, ...)` + `graph.invoke(None, config=config)` across separate OS processes (verified via `subprocess.run` tests).
-5. **Java 21 `payments-lab` (`ledger_sentinel_ai`) Read-Only Bridge ([`ledger_client.py`](src/finvigil/ledger_client.py))**: Connects directly in read-only mode to the Java 21 `payments-lab` PostgreSQL 18 schema (`127.0.0.1:55432/payments` via `sync_from_java_ledger_postgres` or `POST /v1/ledger/sync-java`) and OpenAPI 3.1 HTTP endpoints (`/v1/accounts/{accountId}`, `/v1/accounts/{accountId}/entries`, `/v1/transfers/{transferId}` via `JavaLedgerReadOnlyClient`).
-
----
-
-## Quickstart
+## Tests and CI
 
 ```bash
-# 1. Seed the 600-account integer-cent ledger and train the chronological XGBoost model
-.venv/bin/python -m data.seed_ledger
-.venv/bin/python -m ml.train
-
-# 2. Run the test suite (including multi-process restart tests) and the 60-case Eval Gate
-.venv/bin/pytest -v
-.venv/bin/python -m evals.runner
-
-# 3. Start the FastAPI server locally (defaults to v1 read-only mode)
-.venv/bin/uvicorn finvigil.api.app:app --reload --port 8000
+pytest -v                 # seeds a temporary ledger and trains a model first
+python -m evals.runner    # 60-case eval gate; exits non-zero below a 90% pass rate
 ```
+
+In the [last CI run on `main`](https://github.com/gunnarwrld/finvigil/actions/runs/51372840684) (23 December 2026), all 37 tests passed and the eval suite passed 56 of 60 cases (93.3%), with precision and recall both at 92.3%. The suite has 10 curated golden cases, 20 held-out `LAYERING_MULE` fraud accounts and 30 held-out benign accounts. `test_60_case_holdout_eval_suite_passes_ci_gate` requires a pass rate of at least 90%, precision of at least 90%, recall of at least 85% and an average cost of at most €0.15. The runner writes its results to `evals/latest_results.json`, which is not committed. See [docs/evaluation.md](docs/evaluation.md).
+
+GitHub Actions runs on pushes and pull requests to `main` or `master`. It installs `.[dev,prod]`, runs `ruff check` and strict `mypy`, then seeds, trains, runs `pytest -v` and the eval runner.
+
+## Limits
+
+- The ledger is synthetic and seeded. No real bank data is included.
+- The default LLM provider is a local Ollama server. If a call fails, FinVigil silently uses deterministic fallback text and marks the model as `-fallback`. The eval run in CI does not set the offline mode, so it uses this fallback.
+- The budgets are not hard caps. The ledger analyst, risk scorer and case writer always run, so a very low limit can be exceeded.
+- `case_file_sha256` covers the case ID, account, score, model version, cited transactions and recommended action. It does not cover the summary text, key findings or policy citations.
+- Token counts in offline mode are a regex estimate. Costs are computed from configured per-1k-token prices, not from provider bills.
+- The SQL read-only transaction and the 2000 ms statement timeout apply only on PostgreSQL. SQLite connections are read-only (`PRAGMA query_only`), but they have no statement timeout.
+- Checkpoints are stored with `pickle`, so the checkpoint file must be trusted. Replacing it is planned in PLAN.md (T03).
+- The streaming route sends its events after the run finishes, not live (T06).
+- The CI step label says 95%, but the gate in `evals/runner.py` is 90% (T07).
+- `infra/docker-compose.yml` starts the API as `production` without `FINVIGIL_AUTH_TOKENS_JSON`, so the settings check should stop it from starting until you add that variable. CI does not test the Compose stack.
+- Local and test environments accept documented demo Bearer tokens. Never expose them.
+- The policy corpus is four short regulation excerpts. It is not legal advice.
+
+## License
+
+`pyproject.toml` declares MIT, but this repository has no LICENSE file yet.
