@@ -90,6 +90,53 @@ def test_approve_endpoint_enforces_bearer_auth_and_case_hash_binding(
     assert approve_2.json()["action_receipt"]["was_replayed"] is True
 
 
+def test_get_missing_investigation() -> None:
+    response = client.get("/v1/investigations/API-MISSING")
+    assert response.status_code == 404
+    assert "API-MISSING" in response.json()["detail"]
+
+
+def test_reject_requires_matching_hash_and_persists_without_freeze(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "enable_freeze_actions", False)
+    case_id = "API-REJECT-7712"
+    url = f"/v1/investigations/{case_id}"
+    created = client.post(
+        "/v1/investigations",
+        json={"query": "Investigate account 7712", "account_id": "7712", "case_id": case_id},
+    )
+    assert created.status_code == 200
+    digest = created.json()["case_file"]["case_file_sha256"]
+
+    mismatch = client.post(
+        f"{url}/approve",
+        headers=VALID_BEARER,
+        json={"decision": "REJECT", "case_file_sha256": "0" * 64},
+    )
+    assert mismatch.status_code == 409
+    pending = client.get(url)
+    assert pending.status_code == 200
+    state = pending.json()
+    assert state["case_id"] == case_id
+    assert state["case_file"]["case_file_sha256"] == digest
+    assert state["status"] == "AWAITING_HUMAN_APPROVAL"
+    assert state["human_decision"] is None
+
+    rejected = client.post(
+        f"{url}/approve",
+        headers=VALID_BEARER,
+        json={"decision": "REJECT", "case_file_sha256": digest},
+    )
+    assert rejected.status_code == 200
+    body = rejected.json()
+    assert body["status"] == "REJECTED_BY_HUMAN"
+    assert body["human_decision"]["approved"] is False
+    assert body["human_decision"]["case_file_sha256"] == digest
+    assert body["action_receipt"] is None
+    assert client.get(url).json()["status"] == "REJECTED_BY_HUMAN"
+
+
 def test_sse_streaming_endpoint() -> None:
     """Verify POST /v1/investigations/stream emits agent_step and case_file SSE events."""
     with client.stream(

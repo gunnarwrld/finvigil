@@ -21,7 +21,7 @@ FinVigil investigates suspected money laundering and fraud on an integer-cent, d
 - **Prompt-injection memos.** Transaction memos are wrapped as untrusted data. A seeded account with adversarial memos is still scored at or above the 0.65 freeze threshold, and a freeze is still recommended. Tested by `test_prompt_injection_in_memo_cannot_hijack_risk_score_or_recommendation` (one account).
 - **Budgets.** The defaults are 8 steps, 12,000 tokens and €0.15 per investigation. When the next step would reach a limit, the supervisor skips the policy lookup and goes straight to the case file. Tested by `test_tight_budget_cuts_policy_rag_agent_first_and_completes_safely`.
 - **No demo tokens in staging or production.** Settings refuse to load if the auth tokens are unset, invalid or still the demo values. The unset and demo cases are tested in `tests/test_auth_config.py`.
-- **Java ledger bridge.** A read-only client and a PostgreSQL sync can import accounts and postings from the separate Java `payments-lab` ledger. `test_java_payments_lab_bridge_sync_and_investigation` covers the import into FinVigil only. No test covers the HTTP client or the PostgreSQL sync. See [docs/java-ledger-bridge.md](docs/java-ledger-bridge.md).
+- **Java ledger bridge.** A read-only client and a PostgreSQL sync can import accounts and postings from the separate Java `payments-lab` ledger. `test_java_payments_lab_bridge_sync_and_investigation` covers the import into FinVigil only. `tests/test_offline_clients.py` covers the client's account read and its 404 with a fake HTTP transport. No test covers its transfer and readiness calls, the PostgreSQL sync or a running ledger. See [docs/java-ledger-bridge.md](docs/java-ledger-bridge.md).
 
 ## Architecture
 
