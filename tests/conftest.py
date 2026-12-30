@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,11 @@ def seeded_environment(tmp_path_factory: pytest.TempPathFactory) -> str:
     settings.risk_model_path = db_dir / "xgboost_fraud_v1.json"
     settings.ledger_source = "local_db"
     settings.llm_provider = "offline"
+
+    # A test that starts another process: it reads its own settings, so give it the same ones.
+    os.environ["FINVIGIL_RISK_MODEL_PATH"] = str(settings.risk_model_path)
+    os.environ["FINVIGIL_LEDGER_SOURCE"] = settings.ledger_source
+    os.environ["FINVIGIL_LLM_PROVIDER"] = settings.llm_provider
 
     seed_database(db_url=db_url, seed=42)
     train_and_register_model(db_url=db_url, log_to_mlflow=False)
