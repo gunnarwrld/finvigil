@@ -22,6 +22,8 @@ def seeded_environment(tmp_path_factory: pytest.TempPathFactory) -> str:
     settings.database_url = db_url
     settings.readonly_database_url = db_url
     settings.checkpoint_db_path = cp_file
+    settings.risk_model_path = db_dir / "xgboost_fraud_v1.json"
+    settings.ledger_source = "local_db"
     settings.llm_provider = "offline"
 
     seed_database(db_url=db_url, seed=42)

@@ -8,7 +8,7 @@ Goal: Harden security, checkpointing, streaming, CI gates, and test coverage for
 | T02 | Remove local editable path in requirements.txt and block default demo Bearer tokens in staging/production | security | S | todo |
 | T03 | Replace pickle serialization in SqliteLangGraphSaver with safe serde and enable SQLite WAL mode | security | M | todo |
 | T04 | Support bound SQL parameters in execute_guarded_sql to remove S608 interpolation in ledger_analyst.py | refactor | M | todo |
-| T05 | Add offline unit tests for JavaLedgerReadOnlyClient, invoke_llm, REJECT approvals, and GET case 404/200 | tests | M | todo |
+| T05 | Add offline unit tests for JavaLedgerReadOnlyClient, invoke_llm, REJECT approvals, and GET case 404/200 | tests | M | done |
 | T06 | Stream real incremental LangGraph node events in POST /v1/investigations/stream instead of post-run replay | feature | M | todo |
 | T07 | Align CI eval gate threshold/label and set FINVIGIL_LLM_PROVIDER=offline in GitHub Actions workflow | ci | S | todo |
 | T08 | Add PostgreSQL pgvector similarity query path in policy_retriever.py with SQLite fallback | refactor | M | todo |

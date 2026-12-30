@@ -27,4 +27,4 @@ Its base URL is `FINVIGIL_JAVA_LEDGER_BASE_URL` (default `http://localhost:8080`
 
 ## What is tested
 
-`test_java_payments_lab_bridge_sync_and_investigation` builds an account view in the Java format and imports it with `sync_account_view_into_finvigil`. It then checks that an investigation cites the imported transfer and recommends a freeze. No test calls the HTTP client, the PostgreSQL sync or the sync route. Those paths need a running `payments-lab` service, which this repository does not include.
+`test_java_payments_lab_bridge_sync_and_investigation` builds an account view in the Java format and imports it with `sync_account_view_into_finvigil`. It then checks that an investigation cites the imported transfer and recommends a freeze. `tests/test_offline_clients.py` calls `fetch_account_view` with a fake HTTP transport: a statement in two pages, the Bearer header and a 404. No test calls `fetch_transfer`, `check_readiness`, the PostgreSQL sync or the sync route, and none runs against a real `payments-lab` service, which this repository does not include.

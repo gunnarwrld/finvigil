@@ -51,6 +51,6 @@ Hosted endpoints need your own account and spend your quota.
 
 - **Reasoning text.** The client strips a `<think>...</think>` block, such as DeepSeek-R1 emits, out of the answer and stores it separately. It also reads a `reasoning_content` field when the response has one. Tested by `test_deepseek_r1_think_tag_extraction`.
 - **Reply length.** Each call asks for at most 280 output tokens, at temperature 0 by default.
-- **Silent fallback.** If a call fails for any reason, the client returns the deterministic fallback text. The model name then ends in `-fallback` and `is_live_call` is false. No test covers a live or failing endpoint.
+- **Silent fallback.** If a call fails for any reason, the client returns the deterministic fallback text. The model name then ends in `-fallback` and `is_live_call` is false. `test_llm_mock_provider` covers a normal answer and a 503 with a fake HTTP transport. No test calls a live endpoint.
 - **Token counts.** The client uses the provider's `usage` numbers when they are present. Otherwise it uses a regex estimate.
 - **`azure`.** The provider setting accepts `azure`, but the client has no Azure-specific code. It is sent the same OpenAI-compatible request.
