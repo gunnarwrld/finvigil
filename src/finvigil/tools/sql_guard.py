@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -40,6 +41,8 @@ FORBIDDEN_FUNCTIONS: frozenset[str] = frozenset(
 )
 
 FORBIDDEN_COLUMNS: frozenset[str] = frozenset({"is_fraud_label"})
+
+_PYFORMAT_PLACEHOLDER = re.compile(r"%\(([A-Za-z_][A-Za-z0-9_]*)\)s")
 
 FORBIDDEN_AST_TYPES: tuple[type[exp.Expression], ...] = (
     exp.Insert,
@@ -188,7 +191,10 @@ def validate_and_rewrite_sql(
             effective_limit = min(requested_limit, row_cap)
 
     rewritten_ast = root.limit(effective_limit)
-    safe_sql = rewritten_ast.sql(dialect="postgres")
+    out_dialect = "sqlite" if dialect == "sqlite" else "postgres"
+    safe_sql = rewritten_ast.sql(dialect=out_dialect)
+    # sqlglot emits pyformat binds for PostgreSQL. SQLAlchemy text() needs :name.
+    safe_sql = _PYFORMAT_PLACEHOLDER.sub(r":\1", safe_sql)
 
     return ValidatedSQL(
         original_sql=raw_sql,
@@ -203,20 +209,28 @@ def execute_guarded_sql(
     *,
     db_url: str | None = None,
     max_rows: int | None = None,
+    params: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate SQL via sqlglot and execute it inside a read-only, timeout-bounded session."""
+    bound_params = dict(params or {})
     validated = validate_and_rewrite_sql(raw_sql, max_rows=max_rows)
 
     with session_scope(db_url, readonly=True) as session:
         bind = session.get_bind()
         dialect_name = bind.dialect.name
+        if dialect_name == "sqlite":
+            validated = validate_and_rewrite_sql(
+                raw_sql,
+                max_rows=max_rows,
+                dialect="sqlite",
+            )
         if dialect_name == "postgresql":
             session.execute(text("SET LOCAL TRANSACTION READ ONLY;"))
             session.execute(
                 text(f"SET LOCAL statement_timeout = '{int(settings.sql_statement_timeout_ms)}ms';")
             )
 
-        result = session.execute(text(validated.safe_sql))
+        result = session.execute(text(validated.safe_sql), bound_params)
         columns = list(result.keys())
         fetched = result.fetchmany(validated.effective_limit)
 
@@ -232,6 +246,7 @@ def execute_guarded_sql(
 
     return {
         "safe_sql": validated.safe_sql,
+        "params": bound_params,
         "referenced_tables": list(validated.referenced_tables),
         "row_count": len(rows),
         "effective_limit": validated.effective_limit,
