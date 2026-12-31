@@ -95,13 +95,13 @@ GitHub Actions runs on pushes and pull requests to `main` or `master`. It instal
 - `case_file_sha256` covers the case ID, account, score, model version, cited transactions and recommended action. It does not cover the summary text, key findings or policy citations.
 - Token counts in offline mode are a regex estimate. Costs are computed from configured per-1k-token prices, not from provider bills.
 - The SQL read-only transaction and the 2000 ms statement timeout apply only on PostgreSQL. SQLite connections are read-only (`PRAGMA query_only`), but they have no statement timeout.
-- Checkpoints are stored as a tagged JSON envelope of plain data (strings, bytes, tuples, lists and dicts). Inner channel values stay as LangGraph serde tuples. Loading never unpickles a row. A legacy pickle row, a truncated payload or a hostile payload is skipped with a warning for that thread only, and other threads still load. SQLite WAL mode is enabled on every checkpoint connection.
+- Checkpoints are stored as a tagged JSON envelope of plain data (strings, bytes, tuples, lists and dicts). Inner channel values stay as LangGraph serde tuples. Loading never unpickles a row. A legacy pickle row, a truncated payload, a hostile payload, a dict with a list key, very deep nesting, or a text column is skipped with a warning for that thread only, and other threads still load. SQLite WAL mode is enabled on every checkpoint connection.
 - The streaming route sends its events after the run finishes, not live (T06).
 - The CI step label says 95%, but the gate in `evals/runner.py` is 90% (T07).
 - `infra/docker-compose.yml` starts the API as `production` without `FINVIGIL_AUTH_TOKENS_JSON`, so the settings check should stop it from starting until you add that variable. CI does not test the Compose stack.
 - Local and test environments accept documented demo Bearer tokens. Never expose them.
 - The policy corpus is four short regulation excerpts. It is not legal advice.
-- Each case file claim is checked offline by lexical overlap against the cited policy passage or ledger row. A verdict is `supported`, `unsupported`, or `mis_cited`. The check cannot see paraphrase, legal interpretation, or facts that are not written in the claim and the cited source. The eval runner reports the citation support rate and fails below `FINVIGIL_CITATION_SUPPORT_MIN_RATE`.
+- Citation support is a word-overlap check, not a proof. A claim is a sentence of the executive summary or a key finding that names a policy or a transaction. Each one gets a verdict: `supported`, `unsupported` or `mis_cited`. The check finds ids that do not exist, amounts and totals that differ from the ledger, and text that fits another policy clearly better. It cannot see paraphrase or legal meaning, or decide whether a policy applies. Offline, the case writer quotes the policy text, so a rate of 100% is expected there; the check matters most when a live model writes the summary. Statements without a source are counted in `claims_omitted`. The eval runner fails below `FINVIGIL_CITATION_SUPPORT_MIN_RATE` ([details](docs/evaluation.md)).
 
 ## License
 

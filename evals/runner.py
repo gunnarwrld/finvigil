@@ -126,6 +126,7 @@ def run_eval_suite(
     tp = fp = tn = fn = 0
     supported_claims = 0
     total_claims = 0
+    omitted_statements = 0
     for item in eval_cases:
         state = run_investigation(
             item["query"],
@@ -136,9 +137,11 @@ def run_eval_suite(
         )
         verdict = judge_case_output(item, dict(state))
         results.append(verdict)
-        case_claims = list((state.get("case_file") or {}).get("claims") or [])
+        case_file = state.get("case_file") or {}
+        case_claims = list(case_file.get("claims") or [])
         total_claims += len(case_claims)
         supported_claims += sum(1 for claim in case_claims if claim.get("verdict") == "supported")
+        omitted_statements += int(case_file.get("claims_omitted") or 0)
 
         is_pos_expected = item["expected_action"] == "FREEZE_ACCOUNT"
         is_pos_actual = verdict["actual_action"] == "FREEZE_ACCOUNT"
@@ -181,6 +184,7 @@ def run_eval_suite(
         "citation_supported_claims": supported_claims,
         "citation_total_claims": total_claims,
         "citation_support_min_rate": settings.citation_support_min_rate,
+        "citation_omitted_statements": omitted_statements,
         "risk_model_version": settings.risk_model_version,
         "results": results,
     }
@@ -190,14 +194,25 @@ def run_eval_suite(
     return summary
 
 
+def eval_gate_failures(report: dict[str, Any]) -> list[str]:
+    """Return the reasons the eval gate fails. An empty list means the gate passed."""
+    reasons: list[str] = []
+    pass_rate = float(report["pass_rate"])
+    if pass_rate < 0.90:
+        reasons.append(f"Eval gate failed: pass_rate={pass_rate:.1%} < 90.0%")
+    min_support = float(report["citation_support_min_rate"])
+    support_rate_value = float(report["citation_support_rate"])
+    if support_rate_value < min_support:
+        reasons.append(
+            "Eval gate failed: citation_support_rate="
+            f"{support_rate_value:.1%} < {min_support:.1%}"
+        )
+    return reasons
+
+
 if __name__ == "__main__":
     report = run_eval_suite()
     print(json.dumps({k: v for k, v in report.items() if k != "results"}, indent=2))
-    if report["pass_rate"] < 0.90:
-        raise SystemExit(f"Eval gate failed: pass_rate={report['pass_rate']:.1%} < 90.0%")
-    min_support = float(report["citation_support_min_rate"])
-    if report["citation_support_rate"] < min_support:
-        raise SystemExit(
-            "Eval gate failed: citation_support_rate="
-            f"{report['citation_support_rate']:.1%} < {min_support:.1%}"
-        )
+    failures = eval_gate_failures(report)
+    if failures:
+        raise SystemExit(failures[0])

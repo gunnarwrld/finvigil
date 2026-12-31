@@ -1,23 +1,40 @@
 """Deterministic claim-level citation support checks.
 
 This is a lexical overlap check against the fixed policy corpus or ledger rows.
-It does not use a model or the network.
+It does not use a model or the network. It is not entailment.
+
+Claims come from the case file itself: sentences of the executive summary and
+entries of the key findings. The claim text is that sentence or entry, word for
+word. A claim cites the policy ids and transaction ids named in its own text.
 
 What it can see:
-- whether a cited policy chunk or transaction id exists
-- whether the claim text shares tokens with the cited passage or ledger row
-- whether numbers in the claim appear in the cited source
+- whether a named policy id or transaction id exists
+- whether a regulatory sentence shares tokens with the cited passage
+- whether another corpus passage fits a regulatory sentence clearly better
+- whether amounts in a sentence with transaction ids match the cited rows
+- whether an inbound or outbound total matches the total computed from all rows
 
 What it cannot see:
 - paraphrase, implication, or legal interpretation
+- whether a policy applies to the case: a sentence that quotes its policy scores high
+- which of several policies named in one sentence backs it: they are read together
 - whether a retrieved passage is the best authority for the case
 - facts that are not written in the claim text or the cited source
+
+What is not a claim with a source is left out of the rate:
+- a sentence or finding that names no policy id and no transaction id, such as the
+  quantitative drivers of the model and the prompt-injection warning
+- the evidence lines about untrusted memo text
+
+The case file and the eval report record how many statements were left out, so
+the support rate is not a check of every sentence in the case file.
 """
 
 from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -28,7 +45,23 @@ ClaimKind = Literal["regulatory", "ledger_fact"]
 ClaimVerdictName = Literal["supported", "unsupported", "mis_cited"]
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:\.[0-9]+)?")
-_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
+_TX_ID_RE = re.compile(r"\bTX-[A-Z0-9-]+\b")
+_ID_RE = re.compile(r"\b[A-Z][A-Z0-9]+(?:-[A-Z0-9]+)+\b")
+# Upper-case ids of this program that are not policies.
+_OTHER_ID_PREFIXES = ("TX-", "ALT-")
+_NUMBER = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
+_EUR_AMOUNT_RE = re.compile(
+    rf"(?:EUR|€)\s*({_NUMBER})|(?<![\w.,-])({_NUMBER})\s*(?:EUR|€)", re.IGNORECASE
+)
+# An amount without a currency: 39,450 or 39450.00, but not 5, 97.65% or 0.9492.
+_PLAIN_AMOUNT_RE = re.compile(
+    r"(?<![\w.,-])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d{2})(?![\d,]|\s*%)"
+)
+_FLOW_TOTAL_RE = re.compile(
+    rf"\b(inbound|outbound)(?:\s+totals?)?(?:\s+(?:is|was|of))?\s*:?\s*(?:EUR|€)\s*({_NUMBER})",
+    re.IGNORECASE,
+)
 _STOPWORDS = frozenset(
     {
         "a",
@@ -60,6 +93,8 @@ _STOPWORDS = frozenset(
 _TOPIC_OVERLAP_MIN = 0.18
 # At or above this overlap, and with matching numbers, the claim is supported.
 _SUPPORT_OVERLAP_MIN = 0.28
+# Another passage must beat the cited one by this margin to count as clearly better.
+_CLEARLY_BETTER_MARGIN = 0.08
 
 
 @dataclass(frozen=True)
@@ -86,20 +121,55 @@ def load_policy_corpus(path: Path | None = None) -> dict[str, dict[str, str]]:
     return corpus
 
 
+def split_summary_sentences(text: str) -> list[str]:
+    """Split an executive summary into sentences, keeping decimals intact."""
+    stripped = text.strip()
+    if not stripped:
+        return []
+    return [part.strip() for part in _SENTENCE_RE.split(stripped) if part.strip()]
+
+
+def named_transaction_ids(text: str) -> list[str]:
+    """Return transaction ids named in the text, in order, without duplicates."""
+    seen: set[str] = set()
+    found: list[str] = []
+    for tx_id in _TX_ID_RE.findall(text):
+        if tx_id not in seen:
+            seen.add(tx_id)
+            found.append(tx_id)
+    return found
+
+
+def named_policy_ids(text: str) -> list[str]:
+    """Return policy ids named in the text, in order, without duplicates.
+
+    An id that is not in the corpus counts too, so that an invented one is found. It needs
+    a digit or at least four parts: "HIGH-RISK" is a word, not an id.
+    """
+    found: list[str] = []
+    for item in _ID_RE.findall(text):
+        looks_like_id = any(char.isdigit() for char in item) or item.count("-") >= 3
+        if looks_like_id and not item.startswith(_OTHER_ID_PREFIXES) and item not in found:
+            found.append(item)
+    return found
+
+
 def _tokens(text: str) -> set[str]:
     return {tok for tok in _TOKEN_RE.findall(text.lower()) if tok not in _STOPWORDS}
 
 
-def _numbers(text: str) -> set[str]:
-    values: set[str] = set()
-    for raw in _NUMBER_RE.findall(text.replace(",", "")):
-        if "." in raw:
-            values.add(raw.rstrip("0").rstrip(".") if "." in raw else raw)
-            values.add(str(float(raw)))
-        else:
-            values.add(raw)
-            values.add(str(float(raw)))
-    return values
+def _to_float(raw: str) -> float:
+    return float(raw.replace(",", ""))
+
+
+def _eur_amounts(text: str) -> list[float]:
+    """Return amounts written with EUR or €."""
+    return [_to_float(prefix or suffix) for prefix, suffix in _EUR_AMOUNT_RE.findall(text)]
+
+
+def _amount_values(text: str) -> list[float]:
+    """Return amounts of money. Ids, counts, percentages and scores are not amounts."""
+    return _eur_amounts(text) + [_to_float(raw) for raw in _PLAIN_AMOUNT_RE.findall(text)]
 
 
 def _overlap_score(claim_text: str, source_text: str) -> float:
@@ -121,6 +191,12 @@ def _passage_text(chunk: dict[str, str]) -> str:
     )
 
 
+def best_passage_sentence(about: str, chunk: dict[str, str]) -> str:
+    """Return the sentence of a policy passage that shares most words with `about`."""
+    sentences = split_summary_sentences(chunk.get("content", ""))
+    return max(sentences, key=lambda item: len(_tokens(about) & _tokens(item)), default="")
+
+
 def _ledger_row_text(row: dict[str, Any]) -> str:
     parts = [
         str(row.get("tx_id", "")),
@@ -135,10 +211,42 @@ def _ledger_row_text(row: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
+def _row_amount(row: dict[str, Any]) -> float | None:
+    if row.get("amount_eur") is not None:
+        return float(row["amount_eur"])
+    if row.get("amount_cents") is not None:
+        return round(int(row["amount_cents"]) / 100.0, 2)
+    return None
+
+
+def ledger_flow_totals(
+    ledger_rows: list[dict[str, Any]],
+    account_id: str,
+) -> tuple[float, float]:
+    """Return inbound and outbound totals computed from all ledger rows."""
+    inbound = 0.0
+    outbound = 0.0
+    for row in ledger_rows:
+        amount = _row_amount(row)
+        if amount is None:
+            continue
+        if str(row.get("receiver_account_id", "")) == account_id:
+            inbound += amount
+        if str(row.get("sender_account_id", "")) == account_id:
+            outbound += amount
+    return round(inbound, 2), round(outbound, 2)
+
+
+def _amount_allowed(amount: float, allowed: list[float]) -> bool:
+    return any(abs(amount - item) < 0.001 for item in allowed)
+
+
 def _check_regulatory(
     text: str,
     cites: list[str],
     corpus: dict[str, dict[str, str]],
+    ledger_rows: list[dict[str, Any]],
+    account_id: str,
 ) -> ClaimSupport:
     if not cites:
         return ClaimSupport("mis_cited", 0.0)
@@ -159,16 +267,25 @@ def _check_regulatory(
             continue
         best_other = max(best_other, _overlap_score(text, _passage_text(chunk)))
 
-    claim_numbers = _numbers(text)
-    source_numbers = _numbers(cited_text)
-    numbers_match = not claim_numbers or claim_numbers <= source_numbers
-
-    if cited_score < _TOPIC_OVERLAP_MIN and best_other >= cited_score:
+    if best_other >= cited_score + _CLEARLY_BETTER_MARGIN and best_other >= _TOPIC_OVERLAP_MIN:
         return ClaimSupport("mis_cited", cited_score)
     if cited_score < _TOPIC_OVERLAP_MIN:
         return ClaimSupport("mis_cited", cited_score)
-    if not numbers_match:
+
+    inbound, outbound = ledger_flow_totals(ledger_rows, account_id)
+    case_amounts = [inbound, outbound]
+    for row in ledger_rows:
+        amount = _row_amount(row)
+        if amount is not None:
+            case_amounts.append(amount)
+    cited_amounts = _eur_amounts(cited_text)
+    for amount in _eur_amounts(text):
+        if _amount_allowed(amount, cited_amounts):
+            continue
+        if _amount_allowed(amount, case_amounts):
+            continue
         return ClaimSupport("unsupported", cited_score)
+
     if cited_score >= _SUPPORT_OVERLAP_MIN:
         return ClaimSupport("supported", cited_score)
     return ClaimSupport("unsupported", cited_score)
@@ -185,6 +302,7 @@ def _check_ledger_fact(
     text: str,
     cites: list[str],
     ledger_rows: list[dict[str, Any]],
+    account_id: str,
 ) -> ClaimSupport:
     if not cites:
         return ClaimSupport("mis_cited", 0.0)
@@ -196,23 +314,23 @@ def _check_ledger_fact(
             return ClaimSupport("mis_cited", 0.0)
         matched_rows.append(row)
 
-    source_text = " ".join(_ledger_row_text(row) for row in matched_rows)
-    score = _overlap_score(text, source_text)
-    claim_numbers = _numbers(text)
-    source_numbers = _numbers(source_text)
-    # Account ids and tx ids contain digits; compare the amount-like numbers that
-    # also appear as standalone values in the claim.
-    amount_numbers = {n for n in claim_numbers if "." in n or float(n) >= 100}
-    source_amounts = {n for n in source_numbers if "." in n or float(n) >= 100}
-    if amount_numbers and not amount_numbers <= source_amounts:
-        return ClaimSupport("unsupported", score)
-
-    cited_ids_in_text = all(tx_id.lower() in text.lower() for tx_id in cites)
-    if cited_ids_in_text and score >= _TOPIC_OVERLAP_MIN:
-        return ClaimSupport("supported", max(score, _SUPPORT_OVERLAP_MIN))
-    if score >= _SUPPORT_OVERLAP_MIN:
-        return ClaimSupport("supported", score)
-    return ClaimSupport("unsupported", score)
+    score = _overlap_score(text, " ".join(_ledger_row_text(row) for row in matched_rows))
+    inbound, outbound = ledger_flow_totals(ledger_rows, account_id)
+    row_amounts = [amount for row in matched_rows if (amount := _row_amount(row)) is not None]
+    for amount in _amount_values(text):
+        if not _amount_allowed(amount, [inbound, outbound, *row_amounts]):
+            return ClaimSupport("unsupported", score)
+    for direction, raw in _FLOW_TOTAL_RE.findall(text):
+        party = "receiver_account_id" if direction.lower() == "inbound" else "sender_account_id"
+        total = inbound if direction.lower() == "inbound" else outbound
+        same_way = [
+            amount
+            for row in matched_rows
+            if str(row.get(party, "")) == account_id and (amount := _row_amount(row)) is not None
+        ]
+        if not _amount_allowed(_to_float(raw), [total, *same_way]):
+            return ClaimSupport("unsupported", score)
+    return ClaimSupport("supported", score)
 
 
 def check_claim_support(
@@ -222,6 +340,7 @@ def check_claim_support(
     cites: list[str],
     corpus: dict[str, dict[str, str]],
     ledger_rows: list[dict[str, Any]],
+    account_id: str = "",
 ) -> ClaimSupport:
     """Return a deterministic support verdict for one claim.
 
@@ -229,9 +348,9 @@ def check_claim_support(
     are checked against ledger rows. This is lexical overlap only.
     """
     if kind == "regulatory":
-        return _check_regulatory(text, cites, corpus)
+        return _check_regulatory(text, cites, corpus, ledger_rows, account_id)
     if kind == "ledger_fact":
-        return _check_ledger_fact(text, cites, ledger_rows)
+        return _check_ledger_fact(text, cites, ledger_rows, account_id)
     raise ValueError(f"Unknown claim kind: {kind}")
 
 
@@ -243,78 +362,90 @@ def support_rate(claims: list[dict[str, Any]]) -> float:
     return round(supported / len(claims), 4)
 
 
-def _first_sentence(text: str) -> str:
-    stripped = text.strip()
-    if not stripped:
-        return ""
-    for sep in (". ", ".\n"):
-        if sep in stripped:
-            return stripped.split(sep, 1)[0].strip() + "."
-    return stripped
-
-
-def build_case_claims(
+def _claims_from_statement(
+    text: str,
     *,
-    cited_policy_ids: list[str],
-    cited_transaction_ids: list[str],
-    policy_citations: list[dict[str, Any]],
+    corpus: dict[str, dict[str, str]],
     ledger_rows: list[dict[str, Any]],
     account_id: str,
-    corpus: dict[str, dict[str, str]] | None = None,
+    case_id: str,
 ) -> list[dict[str, Any]]:
-    """Build per-claim citations from the case writer inputs and check each one."""
-    policy_corpus = corpus or load_policy_corpus()
-    citations_by_id = {
-        str(item["chunk_id"]): item for item in policy_citations if "chunk_id" in item
-    }
     claims: list[dict[str, Any]] = []
-
-    for chunk_id in cited_policy_ids:
-        chunk = policy_corpus.get(chunk_id) or citations_by_id.get(chunk_id) or {}
-        title = str(chunk.get("section_title") or chunk_id)
-        excerpt = _first_sentence(str(chunk.get("content") or ""))
-        text = f"{title}. {excerpt}".strip()
+    policy_ids = [item for item in named_policy_ids(text) if item != case_id]
+    tx_ids = named_transaction_ids(text)
+    if policy_ids:
         support = check_claim_support(
             text=text,
             kind="regulatory",
-            cites=[chunk_id],
-            corpus=policy_corpus,
+            cites=policy_ids,
+            corpus=corpus,
             ledger_rows=ledger_rows,
+            account_id=account_id,
         )
         claims.append(
             {
                 "text": text,
                 "kind": "regulatory",
-                "cites": [chunk_id],
+                "cites": policy_ids,
                 "verdict": support.verdict,
                 "score": support.score,
             }
         )
-
-    rows_by_id = {str(row.get("tx_id")): row for row in ledger_rows}
-    for tx_id in cited_transaction_ids:
-        row = rows_by_id.get(tx_id)
-        if row is None:
-            text = f"Ledger row {tx_id} is cited for account {account_id}."
-        else:
-            text = (
-                f"Ledger row {tx_id} is a {row.get('tx_type', 'UNKNOWN')} of "
-                f"{row.get('amount_eur', '')} EUR on account {account_id}."
-            )
+    if tx_ids:
         support = check_claim_support(
             text=text,
             kind="ledger_fact",
-            cites=[tx_id],
-            corpus=policy_corpus,
+            cites=tx_ids,
+            corpus=corpus,
             ledger_rows=ledger_rows,
+            account_id=account_id,
         )
         claims.append(
             {
                 "text": text,
                 "kind": "ledger_fact",
-                "cites": [tx_id],
+                "cites": tx_ids,
                 "verdict": support.verdict,
                 "score": support.score,
             }
         )
     return claims
+
+
+def build_case_claims(
+    *,
+    executive_summary: str,
+    key_findings: list[str],
+    ledger_rows: list[dict[str, Any]],
+    account_id: str,
+    corpus: dict[str, dict[str, str]] | None = None,
+    case_id: str = "",
+    untrusted_evidence: Sequence[str] = (),
+) -> tuple[list[dict[str, Any]], int]:
+    """Build claims from the case-file summary and findings, then check each one.
+
+    Returns the claims and the number of statements left out. `untrusted_evidence` holds the
+    findings that quote memo text: they report what a memo says and are not claims. The caller
+    chooses the case id, which can look like a policy id, so it is passed in.
+    """
+    policy_corpus = corpus or load_policy_corpus()
+    statements = split_summary_sentences(executive_summary) + [
+        finding.strip() for finding in key_findings if finding.strip()
+    ]
+    claims: list[dict[str, Any]] = []
+    omitted = 0
+    for statement in statements:
+        found = (
+            []
+            if statement in untrusted_evidence
+            else _claims_from_statement(
+                statement,
+                corpus=policy_corpus,
+                ledger_rows=ledger_rows,
+                account_id=account_id,
+                case_id=case_id,
+            )
+        )
+        omitted += not found
+        claims.extend(found)
+    return claims, omitted
