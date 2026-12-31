@@ -95,7 +95,7 @@ GitHub Actions runs on pushes and pull requests to `main` or `master`. It instal
 - `case_file_sha256` covers the case ID, account, score, model version, cited transactions and recommended action. It does not cover the summary text, key findings or policy citations.
 - Token counts in offline mode are a regex estimate. Costs are computed from configured per-1k-token prices, not from provider bills.
 - The SQL read-only transaction and the 2000 ms statement timeout apply only on PostgreSQL. SQLite connections are read-only (`PRAGMA query_only`), but they have no statement timeout.
-- Checkpoints are stored with `pickle`, so the checkpoint file must be trusted. Replacing it is planned in PLAN.md (T03).
+- Checkpoints are stored as a tagged JSON envelope of plain data (strings, bytes, tuples, lists and dicts). Inner channel values stay as LangGraph serde tuples. Loading never unpickles a row. A legacy pickle row, a truncated payload or a hostile payload is skipped with a warning for that thread only, and other threads still load. SQLite WAL mode is enabled on every checkpoint connection.
 - The streaming route sends its events after the run finishes, not live (T06).
 - The CI step label says 95%, but the gate in `evals/runner.py` is 90% (T07).
 - `infra/docker-compose.yml` starts the API as `production` without `FINVIGIL_AUTH_TOKENS_JSON`, so the settings check should stop it from starting until you add that variable. CI does not test the Compose stack.

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-import pickle
+import base64
+import json
+import logging
 import sqlite3
 import threading
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +24,92 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from finvigil.config import settings
 
+logger = logging.getLogger(__name__)
+
+# Outer envelope for checkpoint rows. Inner channel values stay as LangGraph
+# serde tuples of (type, bytes). This format can only rebuild plain data.
+_CHECKPOINT_MAGIC = b"FVCK1\n"
+
+
+class CheckpointSerdeError(ValueError):
+    """Raised when a checkpoint payload is not the plain-data envelope."""
+
+
+def _encode_plain(value: Any) -> Any:
+    """Convert checkpoint structures to JSON-safe tagged plain data."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, bytes):
+        return {"$t": "bytes", "v": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, tuple):
+        return {"$t": "tuple", "v": [_encode_plain(item) for item in value]}
+    if isinstance(value, list):
+        return {"$t": "list", "v": [_encode_plain(item) for item in value]}
+    if isinstance(value, dict):
+        return {
+            "$t": "dict",
+            "v": [[_encode_plain(key), _encode_plain(item)] for key, item in value.items()],
+        }
+    raise CheckpointSerdeError(f"Unsupported checkpoint value type: {type(value).__name__}")
+
+
+def _decode_plain(value: Any) -> Any:
+    """Rebuild plain checkpoint data. Never import or call payload-named classes."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, list):
+        raise CheckpointSerdeError("Bare JSON arrays are not a valid checkpoint payload.")
+    if not isinstance(value, dict):
+        raise CheckpointSerdeError(f"Unsupported JSON value type: {type(value).__name__}")
+
+    tag = value.get("$t")
+    payload = value.get("v")
+    if tag == "bytes":
+        if not isinstance(payload, str):
+            raise CheckpointSerdeError("Checkpoint bytes payload must be a base64 string.")
+        try:
+            return base64.b64decode(payload.encode("ascii"), validate=True)
+        except Exception as exc:
+            raise CheckpointSerdeError("Checkpoint bytes payload is not valid base64.") from exc
+    if tag == "tuple":
+        if not isinstance(payload, list):
+            raise CheckpointSerdeError("Checkpoint tuple payload must be a list.")
+        return tuple(_decode_plain(item) for item in payload)
+    if tag == "list":
+        if not isinstance(payload, list):
+            raise CheckpointSerdeError("Checkpoint list payload must be a list.")
+        return [_decode_plain(item) for item in payload]
+    if tag == "dict":
+        if not isinstance(payload, list):
+            raise CheckpointSerdeError("Checkpoint dict payload must be a list of pairs.")
+        decoded: dict[Any, Any] = {}
+        for pair in payload:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise CheckpointSerdeError("Checkpoint dict entries must be key/value pairs.")
+            decoded[_decode_plain(pair[0])] = _decode_plain(pair[1])
+        return decoded
+    raise CheckpointSerdeError("Checkpoint payload is missing a known plain-data tag.")
+
+
+def dumps_checkpoint_blob(value: Any) -> bytes:
+    """Serialize a checkpoint structure as a tagged JSON envelope."""
+    encoded = json.dumps(_encode_plain(value), separators=(",", ":"), ensure_ascii=True)
+    return _CHECKPOINT_MAGIC + encoded.encode("utf-8")
+
+
+def loads_checkpoint_blob(blob: bytes) -> Any:
+    """Deserialize a tagged JSON envelope. Reject pickle and truncated payloads."""
+    if not blob.startswith(_CHECKPOINT_MAGIC):
+        raise CheckpointSerdeError(
+            "Checkpoint payload is not the FinVigil plain-data envelope; refusing to load it."
+        )
+    raw = blob[len(_CHECKPOINT_MAGIC) :]
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CheckpointSerdeError("Checkpoint payload is truncated or not valid JSON.") from exc
+    return _decode_plain(parsed)
+
 
 class SqliteLangGraphSaver(InMemorySaver):
     """Persistent LangGraph checkpointer backed by SQLite across OS processes."""
@@ -34,10 +123,25 @@ class SqliteLangGraphSaver(InMemorySaver):
         self._sync_from_disk()
 
     def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        return conn
+
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        """Open a SQLite connection, commit or roll back, and always close it."""
+        conn = self._connect()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def _init_table(self) -> None:
-        with self._connect() as conn:
+        with self._connection() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS langgraph_thread_state (
@@ -48,12 +152,44 @@ class SqliteLangGraphSaver(InMemorySaver):
                 )
                 """
             )
-            conn.commit()
+
+    def _load_thread_blobs(
+        self,
+        thread_id: str,
+        storage_blob: bytes,
+        writes_blob: bytes,
+        blobs_blob: bytes,
+    ) -> tuple[Any, Any, Any] | None:
+        """Decode one thread. Skip the thread if any blob is unsafe or truncated."""
+        try:
+            ns_dict = loads_checkpoint_blob(storage_blob)
+            thread_writes = loads_checkpoint_blob(writes_blob)
+            thread_blobs = loads_checkpoint_blob(blobs_blob)
+        except CheckpointSerdeError as exc:
+            logger.warning(
+                "Skipping checkpoint thread %s: %s",
+                thread_id,
+                exc,
+            )
+            return None
+        if not isinstance(ns_dict, dict) or not isinstance(thread_writes, dict):
+            logger.warning(
+                "Skipping checkpoint thread %s: decoded payload is not a mapping.",
+                thread_id,
+            )
+            return None
+        if not isinstance(thread_blobs, dict):
+            logger.warning(
+                "Skipping checkpoint thread %s: decoded blobs payload is not a mapping.",
+                thread_id,
+            )
+            return None
+        return ns_dict, thread_writes, thread_blobs
 
     def _sync_from_disk(self, thread_id: str | None = None) -> None:
         """Hydrate in-memory structures from SQLite on checkpointer initialization."""
         with self._lock:
-            with self._connect() as conn:
+            with self._connection() as conn:
                 if thread_id is not None:
                     rows = conn.execute(
                         "SELECT thread_id, storage_bytes, writes_bytes, blobs_bytes "
@@ -67,13 +203,13 @@ class SqliteLangGraphSaver(InMemorySaver):
                     ).fetchall()
 
             for tid, s_blob, w_blob, b_blob in rows:
-                # Restricted to internal LangGraph serde tuples persisted in local SQLite
-                ns_dict = pickle.loads(s_blob)  # noqa: S301
+                loaded = self._load_thread_blobs(tid, s_blob, w_blob, b_blob)
+                if loaded is None:
+                    continue
+                ns_dict, thread_writes, thread_blobs = loaded
                 self.storage[tid] = defaultdict(dict, ns_dict)
-                thread_writes = pickle.loads(w_blob)  # noqa: S301
                 for k, v in thread_writes.items():
                     self.writes[k] = v
-                thread_blobs = pickle.loads(b_blob)  # noqa: S301
                 for k, v in thread_blobs.items():
                     self.blobs[k] = v
 
@@ -84,11 +220,11 @@ class SqliteLangGraphSaver(InMemorySaver):
             thread_writes = {k: dict(v) for k, v in self.writes.items() if k[0] == thread_id}
             thread_blobs = {k: v for k, v in self.blobs.items() if k[0] == thread_id}
 
-            s_blob = pickle.dumps(ns_dict, protocol=pickle.HIGHEST_PROTOCOL)
-            w_blob = pickle.dumps(thread_writes, protocol=pickle.HIGHEST_PROTOCOL)
-            b_blob = pickle.dumps(thread_blobs, protocol=pickle.HIGHEST_PROTOCOL)
+            s_blob = dumps_checkpoint_blob(ns_dict)
+            w_blob = dumps_checkpoint_blob(thread_writes)
+            b_blob = dumps_checkpoint_blob(thread_blobs)
 
-            with self._connect() as conn:
+            with self._connection() as conn:
                 conn.execute(
                     """
                     INSERT INTO langgraph_thread_state (thread_id, storage_bytes, writes_bytes, blobs_bytes)
@@ -100,7 +236,6 @@ class SqliteLangGraphSaver(InMemorySaver):
                     """,
                     (thread_id, s_blob, w_blob, b_blob),
                 )
-                conn.commit()
 
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         with self._lock:
@@ -109,12 +244,11 @@ class SqliteLangGraphSaver(InMemorySaver):
     def delete_thread(self, thread_id: str) -> None:
         with self._lock:
             super().delete_thread(thread_id)
-            with self._connect() as conn:
+            with self._connection() as conn:
                 conn.execute(
                     "DELETE FROM langgraph_thread_state WHERE thread_id = ?",
                     (thread_id,),
                 )
-                conn.commit()
 
     def put(
         self,
