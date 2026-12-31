@@ -86,7 +86,13 @@ def _decode_plain(value: Any) -> Any:
         for pair in payload:
             if not isinstance(pair, list) or len(pair) != 2:
                 raise CheckpointSerdeError("Checkpoint dict entries must be key/value pairs.")
-            decoded[_decode_plain(pair[0])] = _decode_plain(pair[1])
+            key = _decode_plain(pair[0])
+            try:
+                decoded[key] = _decode_plain(pair[1])
+            except TypeError as exc:
+                raise CheckpointSerdeError(
+                    "Checkpoint dict keys must be hashable plain data."
+                ) from exc
         return decoded
     raise CheckpointSerdeError("Checkpoint payload is missing a known plain-data tag.")
 
@@ -99,16 +105,27 @@ def dumps_checkpoint_blob(value: Any) -> bytes:
 
 def loads_checkpoint_blob(blob: bytes) -> Any:
     """Deserialize a tagged JSON envelope. Reject pickle and truncated payloads."""
-    if not blob.startswith(_CHECKPOINT_MAGIC):
-        raise CheckpointSerdeError(
-            "Checkpoint payload is not the FinVigil plain-data envelope; refusing to load it."
-        )
-    raw = blob[len(_CHECKPOINT_MAGIC) :]
     try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise CheckpointSerdeError("Checkpoint payload is truncated or not valid JSON.") from exc
-    return _decode_plain(parsed)
+        if not isinstance(blob, (bytes, bytearray)):
+            raise CheckpointSerdeError(
+                "Checkpoint payload must be bytes; refusing to load a text column."
+            )
+        if not blob.startswith(_CHECKPOINT_MAGIC):
+            raise CheckpointSerdeError(
+                "Checkpoint payload is not the FinVigil plain-data envelope; refusing to load it."
+            )
+        raw = blob[len(_CHECKPOINT_MAGIC) :]
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+            raise CheckpointSerdeError(
+                "Checkpoint payload is truncated or not valid JSON."
+            ) from exc
+        return _decode_plain(parsed)
+    except CheckpointSerdeError:
+        raise
+    except (TypeError, RecursionError, ValueError, AttributeError) as exc:
+        raise CheckpointSerdeError("Checkpoint payload is not valid plain data.") from exc
 
 
 class SqliteLangGraphSaver(InMemorySaver):

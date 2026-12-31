@@ -9,7 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from finvigil.agents.checkpointer import SqliteLangGraphSaver
+from finvigil.agents.checkpointer import (
+    CheckpointSerdeError,
+    SqliteLangGraphSaver,
+    dumps_checkpoint_blob,
+    loads_checkpoint_blob,
+)
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
@@ -135,3 +140,72 @@ def test_old_pickle_row_is_skipped_and_other_threads_still_load(
     assert "good-thread" in reloaded.storage
     assert "legacy-thread" not in reloaded.storage
     assert any("legacy-thread" in record.getMessage() for record in caplog.records)
+
+
+def _nested_list_blob(depth: int) -> bytes:
+    payload = '{"$t":"list","v":[]}'
+    for _ in range(depth):
+        payload = '{"$t":"list","v":[' + payload + "]}"
+    return b"FVCK1\n" + payload.encode("utf-8")
+
+
+def test_loads_checkpoint_blob_rejects_dict_with_list_key() -> None:
+    """A dict key that is a list must become CheckpointSerdeError, not TypeError."""
+    blob = b'FVCK1\n{"$t":"dict","v":[[{"$t":"list","v":[1]},2]]}'
+    with pytest.raises(CheckpointSerdeError):
+        loads_checkpoint_blob(blob)
+
+
+def test_loads_checkpoint_blob_rejects_very_deep_nesting() -> None:
+    """Very deep nesting must become CheckpointSerdeError, not RecursionError."""
+    with pytest.raises(CheckpointSerdeError):
+        loads_checkpoint_blob(_nested_list_blob(1000))
+
+
+def test_loads_checkpoint_blob_rejects_text_instead_of_bytes() -> None:
+    """A text payload must become CheckpointSerdeError, not TypeError."""
+    with pytest.raises(CheckpointSerdeError):
+        loads_checkpoint_blob("FVCK1\n{}")  # type: ignore[arg-type]
+
+
+def test_bad_checkpoint_payloads_do_not_stop_startup(tmp_path: Path) -> None:
+    """List-key, deep-nesting and text payloads must skip only that thread."""
+    db_path = tmp_path / "bad_payload_checkpoints.sqlite"
+    saver = SqliteLangGraphSaver(db_path)
+    saver.storage["good-thread"] = {"ns": {"cp": (("json", b"{}"), ("json", b"{}"), None)}}
+    saver._flush_thread_to_disk("good-thread")
+
+    empty = dumps_checkpoint_blob({})
+    _insert_thread_row(
+        db_path,
+        "list-key-thread",
+        b'FVCK1\n{"$t":"dict","v":[[{"$t":"list","v":[1]},2]]}',
+        empty,
+        empty,
+    )
+    _insert_thread_row(
+        db_path,
+        "deep-thread",
+        _nested_list_blob(1000),
+        empty,
+        empty,
+    )
+
+    conn = _connect(db_path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO langgraph_thread_state (thread_id, storage_bytes, writes_bytes, blobs_bytes)
+            VALUES (?, ?, ?, ?)
+            """,
+            ("text-thread", "FVCK1\n{}", empty, empty),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    reloaded = SqliteLangGraphSaver(db_path)
+    assert "good-thread" in reloaded.storage
+    assert "list-key-thread" not in reloaded.storage
+    assert "deep-thread" not in reloaded.storage
+    assert "text-thread" not in reloaded.storage
