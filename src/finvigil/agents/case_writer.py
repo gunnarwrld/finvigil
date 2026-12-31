@@ -6,11 +6,12 @@ import json
 from typing import Any, Literal
 
 from finvigil.agents.budget import BudgetSnapshot
-from finvigil.agents.state import CaseFile, InvestigationState
+from finvigil.agents.state import CaseClaim, CaseFile, InvestigationState
 from finvigil.auth import compute_case_file_hash
 from finvigil.config import settings
 from finvigil.llm import invoke_llm
 from finvigil.observability import trace_agent_step
+from finvigil.tools.citation_support import build_case_claims
 
 
 def case_writer_node(state: InvestigationState) -> dict[str, Any]:
@@ -136,6 +137,18 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
         }
         case_hash = compute_case_file_hash(draft_dict)
 
+        ledger_rows = list(ledger_findings.get("transactions") or [])
+        checked_claims = [
+            CaseClaim.model_validate(claim)
+            for claim in build_case_claims(
+                cited_policy_ids=cited_policies,
+                cited_transaction_ids=cited_txs,
+                policy_citations=list(policies),
+                ledger_rows=ledger_rows,
+                account_id=account_id,
+            )
+        ]
+
         case_file = CaseFile(
             case_id=case_id,
             account_id=account_id,
@@ -153,6 +166,7 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
             case_file_sha256=case_hash,
             llm_model_used=llm_resp.model_used,
             budget_exhausted_warning=updated_budget.exhausted_reason,
+            claims=checked_claims,
         )
 
         trace_events = list(state.get("trace_events", []))

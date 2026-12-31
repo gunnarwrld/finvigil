@@ -101,6 +101,7 @@ GitHub Actions runs on pushes and pull requests to `main` or `master`. It instal
 - `infra/docker-compose.yml` starts the API as `production` without `FINVIGIL_AUTH_TOKENS_JSON`, so the settings check should stop it from starting until you add that variable. CI does not test the Compose stack.
 - Local and test environments accept documented demo Bearer tokens. Never expose them.
 - The policy corpus is four short regulation excerpts. It is not legal advice.
+- Each case file claim is checked offline by lexical overlap against the cited policy passage or ledger row. A verdict is `supported`, `unsupported`, or `mis_cited`. The check cannot see paraphrase, legal interpretation, or facts that are not written in the claim and the cited source. The eval runner reports the citation support rate and fails below `FINVIGIL_CITATION_SUPPORT_MIN_RATE`.
 
 ## License
 

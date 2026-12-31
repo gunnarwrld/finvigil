@@ -12,13 +12,15 @@ This page describes how FinVigil is evaluated. The README links here.
 | Held-out `LAYERING_MULE` fraud accounts 9111 to 9130 | 20 | `FREEZE_ACCOUNT`, paused at `AWAITING_HUMAN_APPROVAL`, score from 0.65 to 1.00 |
 | Held-out benign accounts 9201 to 9230 | 30 | `DISMISS_ALERT`, `COMPLETED_NO_FREEZE`, score below 0.65 |
 
-A case passes only if all ten checks in `judge_case_output` pass. The checks are: the action, the status, the score range, the required transaction citations, at least one policy citation, the cited model version, a 64-character `case_file_sha256`, the expected prompt-injection flag, and both the cost and step budgets.
+A case passes only if all eleven checks in `judge_case_output` pass. The checks are: the action, the status, the score range, the required transaction citations, at least one policy citation, the cited model version, a 64-character `case_file_sha256`, the expected prompt-injection flag, both the cost and step budgets, and that every claim citation is supported.
 
-The runner prints the pass rate, precision, recall, the confusion matrix, and the average tokens, cost and steps per investigation. It writes the full results to `evals/latest_results.json`, which is git-ignored. It exits with an error when the pass rate is below 90%.
+The runner prints the pass rate, precision, recall, the confusion matrix, the citation support rate, and the average tokens, cost and steps per investigation. It writes the full results to `evals/latest_results.json`, which is git-ignored. It exits with an error when the pass rate is below 90%, or when the citation support rate is below `FINVIGIL_CITATION_SUPPORT_MIN_RATE`.
+
+Citation support is a deterministic lexical overlap check. Regulatory claims are compared with the cited passage in `data/aml_policies.json`. Ledger facts are compared with the cited ledger rows. A missing citation, or a cited passage about something else, is `mis_cited`. A present source that does not back the claim text is `unsupported`. The check does not use a model or the network.
 
 The policy citation check is weak: when the policy lookup is skipped, the case writer cites `EU-AI-ACT-2024-1689-ART-14` by default.
 
-`test_60_case_holdout_eval_suite_passes_ci_gate` runs the same suite in offline LLM mode. It asserts exactly 60 cases, a pass rate of at least 90%, precision of at least 90%, recall of at least 85%, and an average cost of at most €0.15.
+`test_60_case_holdout_eval_suite_passes_ci_gate` runs the same suite in offline LLM mode. It asserts exactly 60 cases, a pass rate of at least 90%, precision of at least 90%, recall of at least 85%, an average cost of at most €0.15, and a citation support rate at least as high as the configured minimum.
 
 ## Last CI result
 

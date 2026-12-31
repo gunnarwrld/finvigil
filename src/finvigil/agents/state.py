@@ -7,6 +7,16 @@ from typing import Any, Literal, TypedDict
 from pydantic import BaseModel, Field, model_validator
 
 
+class CaseClaim(BaseModel):
+    """One case-file claim with the citation it relies on and a support verdict."""
+
+    text: str
+    kind: Literal["regulatory", "ledger_fact"]
+    cites: list[str] = Field(min_length=1)
+    verdict: Literal["supported", "unsupported", "mis_cited"]
+    score: float = Field(ge=0.0, le=1.0)
+
+
 class CaseFile(BaseModel):
     """Structured case file produced by the Case Writer agent with mandatory citations and SHA-256."""
 
@@ -26,6 +36,7 @@ class CaseFile(BaseModel):
     case_file_sha256: str = Field(min_length=64, max_length=64)
     llm_model_used: str = "offline"
     budget_exhausted_warning: str | None = None
+    claims: list[CaseClaim] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_freeze_consistency(self) -> CaseFile:
