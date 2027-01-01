@@ -134,19 +134,23 @@ class SqliteLangGraphSaver(InMemorySaver):
     def __init__(self, db_path: Path | None = None) -> None:
         super().__init__()
         self._lock = threading.RLock()
+        self._transaction: sqlite3.Connection | None = None
         self.db_path = Path(db_path or settings.checkpoint_db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_table()
         self._sync_from_disk()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL")
         return conn
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
         """Open a SQLite connection, commit or roll back, and always close it."""
+        if self._transaction is not None:
+            yield self._transaction
+            return
         conn = self._connect()
         try:
             yield conn
@@ -156,6 +160,22 @@ class SqliteLangGraphSaver(InMemorySaver):
             raise
         finally:
             conn.close()
+
+    @contextmanager
+    def locked_thread(self, thread_id: str) -> Iterator[None]:
+        """Reload after acquiring the write lock and commit all graph writes together.
+
+        Use a dedicated saver per decision. LangGraph can flush from worker threads,
+        so the saver lock serializes their access to this transaction.
+        """
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._transaction = conn
+            try:
+                self._sync_from_disk(thread_id)
+                yield
+            finally:
+                self._transaction = None
 
     def _init_table(self) -> None:
         with self._connection() as conn:

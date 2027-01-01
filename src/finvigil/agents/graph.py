@@ -26,7 +26,12 @@ from finvigil.observability import (
     INVESTIGATIONS_TOTAL,
     trace_agent_step,
 )
-from finvigil.tools.ledger_actions import execute_idempotent_freeze
+from finvigil.tools.ledger_actions import (
+    InvalidCaseStateError,
+    build_idempotency_key,
+    execute_idempotent_freeze,
+    record_freeze_decision,
+)
 
 
 class CaseAlreadyExistsError(ValueError):
@@ -35,6 +40,10 @@ class CaseAlreadyExistsError(ValueError):
 
 class CaseHashMismatchError(ValueError):
     """Raised when an approval request's case_file_sha256 does not match the checkpointed CaseFile."""
+
+
+class FourEyesError(PermissionError):
+    """The requester cannot approve their own case."""
 
 
 class FreezeDisabledError(PermissionError):
@@ -69,7 +78,7 @@ def human_approval_node(state: InvestigationState) -> dict[str, Any]:
         {
             "step": state["budget"]["steps_used"],
             "agent": "human_approval",
-            "summary": f"Authenticated decision REJECTED by {reviewer}; account {state['account_id']} remains ACTIVE.",
+            "summary": f"Freeze rejected by {reviewer} for account {state['account_id']}.",
             "cost_eur": state["budget"]["cost_eur"],
         }
     )
@@ -313,46 +322,93 @@ def resume_investigation_after_approval(
     checkpoint_file: Path | None = None,
 ) -> InvestigationState:
     """Resume a paused investigation natively via LangGraph checkpointer (survives OS restarts)."""
-    if approved and not settings.enable_freeze_actions:
-        raise FreezeDisabledError(
-            "Account freeze execution is disabled in v1 read-only mode "
-            "(set FINVIGIL_ENABLE_FREEZE_ACTIONS=true to enable)."
-        )
-
     saver = SqliteLangGraphSaver(checkpoint_file)
     graph = build_investigation_graph(checkpointer=saver)
     config: RunnableConfig = {"configurable": {"thread_id": case_id}}
 
-    snapshot = graph.get_state(config)
-    if snapshot is None or not snapshot.values:
-        raise KeyError(f"No saved LangGraph checkpoint found for case_id '{case_id}'.")
+    with saver.locked_thread(case_id):
+        snapshot = graph.get_state(config)
+        if snapshot is None or not snapshot.values:
+            raise KeyError(f"No saved LangGraph checkpoint found for case_id '{case_id}'.")
 
-    saved_case_file = snapshot.values.get("case_file") or {}
-    expected_hash = str(saved_case_file.get("case_file_sha256", ""))
-    if not expected_hash or not hmac.compare_digest(
-        case_file_sha256.strip().encode("utf-8"),
-        expected_hash.encode("utf-8"),
-    ):
-        raise CaseHashMismatchError(
-            f"Case file SHA-256 mismatch for case '{case_id}': approval must bind to exact reviewed CaseFile."
-        )
+        saved_case_file = snapshot.values.get("case_file") or {}
+        expected_hash = str(saved_case_file.get("case_file_sha256", ""))
+        if not expected_hash or not hmac.compare_digest(
+            case_file_sha256.strip().encode("utf-8"),
+            expected_hash.encode("utf-8"),
+        ):
+            raise CaseHashMismatchError(
+                f"Case file SHA-256 mismatch for case '{case_id}': approval must bind to exact reviewed CaseFile."
+            )
 
-    state_patch: dict[str, Any] = {
-        "human_decision": {
-            "approved": approved,
-            "reviewer": authenticated_reviewer,
-            "case_file_sha256": expected_hash,
-            "notes": notes,
-            "idempotency_key": idempotency_key,
+        state = snapshot.values
+        account_id = state["account_id"]
+        receipt = state.get("action_receipt")
+        if (
+            approved
+            and state.get("status") == "APPROVED_AND_FROZEN"
+            and receipt
+            and receipt["idempotency_key"]
+            == (idempotency_key or build_idempotency_key(case_id, account_id))
+            and receipt["case_id"] == case_id
+            and receipt["account_id"] == account_id
+            and receipt["case_file_sha256"] == expected_hash
+            and receipt["approved_by"] == authenticated_reviewer
+        ):
+            replayed: InvestigationState = dict(state)  # type: ignore[assignment]
+            replayed["action_receipt"] = {**receipt, "was_replayed": True}
+            return replayed
+
+        if (
+            state.get("status") != "AWAITING_HUMAN_APPROVAL"
+            or saved_case_file.get("recommended_action") != "FREEZE_ACCOUNT"
+            or state.get("human_decision") is not None
+        ):
+            raise InvalidCaseStateError("Case is not awaiting a freeze decision.")
+        if approved and not settings.enable_freeze_actions:
+            raise FreezeDisabledError(
+                "Account freeze execution is disabled in v1 read-only mode "
+                "(set FINVIGIL_ENABLE_FREEZE_ACTIONS=true to enable)."
+            )
+
+        requester = state.get("requested_by")
+        if (
+            approved
+            and settings.require_four_eyes
+            and (
+                not requester
+                or requester.split(":", 1)[-1] == authenticated_reviewer.split(":", 1)[-1]
+            )
+        ):
+            raise FourEyesError("Approval requires a different, known requester.")
+        if not approved:
+            record_freeze_decision(
+                case_id=case_id,
+                account_id=account_id,
+                approved=False,
+                approved_by=authenticated_reviewer,
+                case_file_sha256=expected_hash,
+                reason=notes,
+                idempotency_key=idempotency_key,
+                db_url=db_url or state.get("db_url"),
+            )
+
+        state_patch: dict[str, Any] = {
+            "human_decision": {
+                "approved": approved,
+                "reviewer": authenticated_reviewer,
+                "case_file_sha256": expected_hash,
+                "notes": notes,
+                "idempotency_key": idempotency_key,
+            }
         }
-    }
-    if db_url is not None:
-        state_patch["db_url"] = db_url
+        if db_url is not None:
+            state_patch["db_url"] = db_url
 
-    merged_for_approval: InvestigationState = {**snapshot.values, **state_patch}  # type: ignore[typeddict-item]
-    approval_updates = human_approval_node(merged_for_approval)
+        merged_for_approval: InvestigationState = {**snapshot.values, **state_patch}  # type: ignore[typeddict-item]
+        approval_updates = human_approval_node(merged_for_approval)
 
-    # Native LangGraph state update as_node="human_approval" + graph continuation to execute_freeze
-    graph.update_state(config, {**state_patch, **approval_updates}, as_node="human_approval")
-    resumed_state: InvestigationState = graph.invoke(None, config=config)
-    return resumed_state
+        # Native LangGraph state update as_node="human_approval" + graph continuation to execute_freeze
+        graph.update_state(config, {**state_patch, **approval_updates}, as_node="human_approval")
+        resumed_state: InvestigationState = graph.invoke(None, config=config)
+        return resumed_state

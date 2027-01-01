@@ -63,6 +63,9 @@ All investigation routes require a Bearer token. In `FINVIGIL_AUTH_TOKENS_JSON`,
 Omit `case_id` for a generated ID. Reusing an ID returns 409, including before streaming. Only trusted Python callers such as the eval runner can set `allow_rerun=True`.
 `/health` and `/metrics` stay public. Restrict access at the network boundary.
 
+Only a pending freeze recommendation accepts a decision. A rejection records the reviewer and notes in the ledger audit log. Reuse an approval key only for the same case, account, action and digest. A different request with the same key returns 422. Set `FINVIGIL_REQUIRE_FOUR_EYES=true` to require a known requester different from the approving officer (off by default).
+For an existing ledger, run `infra/add-request-fingerprint.sql` once before upgrading. New ledgers get the column automatically. Old keys without a fingerprint cannot authorize new writes.
+
 ## Quick start
 
 ```bash

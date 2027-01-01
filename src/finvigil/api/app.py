@@ -15,6 +15,7 @@ from finvigil import __version__
 from finvigil.agents.graph import (
     CaseAlreadyExistsError,
     CaseHashMismatchError,
+    FourEyesError,
     FreezeDisabledError,
     get_checkpointed_state,
     resume_investigation_after_approval,
@@ -23,6 +24,7 @@ from finvigil.agents.graph import (
 from finvigil.auth import verify_analyst_token, verify_compliance_officer_token
 from finvigil.config import settings
 from finvigil.ledger_client import sync_from_java_ledger_postgres
+from finvigil.tools.ledger_actions import IdempotencyKeyReuseError, InvalidCaseStateError
 
 app = FastAPI(
     title="FinVigil API",
@@ -188,11 +190,13 @@ def approve_or_reject_investigation(
             notes=req.notes,
             idempotency_key=effective_idem_key,
         )
-    except FreezeDisabledError as exc:
+    except (FourEyesError, FreezeDisabledError) as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except CaseHashMismatchError as exc:
+    except IdempotencyKeyReuseError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (CaseHashMismatchError, InvalidCaseStateError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     # Environment & V1 Read-Only Safety Mode
     environment: Literal["local", "test", "staging", "production"] = "local"
     service_name: str = "finvigil"
+    require_four_eyes: bool = False
     enable_freeze_actions: bool = Field(
         default=False,
         description=(
