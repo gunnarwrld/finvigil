@@ -94,14 +94,14 @@ python -m evals.runner    # 60-case eval gate; exits non-zero below a 90% pass r
 
 In the [last CI run on `main`](https://github.com/gunnarwrld/finvigil/actions/runs/51372840684) (23 December 2026), all 37 tests passed and the eval suite passed 56 of 60 cases (93.3%), with precision and recall both at 92.3%. The suite has 10 curated golden cases, 20 held-out `LAYERING_MULE` fraud accounts and 30 held-out benign accounts. `test_60_case_holdout_eval_suite_passes_ci_gate` requires a pass rate of at least 90%, precision of at least 90%, recall of at least 85% and an average cost of at most €0.15. The runner writes its results to `evals/latest_results.json`, which is not committed. See [docs/evaluation.md](docs/evaluation.md).
 
-GitHub Actions runs on pushes and pull requests to `main` or `master`. It installs `.[dev,prod]`, runs `ruff check` and strict `mypy`, then seeds, trains, runs `pytest -v` and the eval runner.
+GitHub Actions runs on pushes and pull requests to `main` or `master`. It installs `.[dev,prod]`, runs Gitleaks, pip-audit, Bandit, `ruff check` and strict `mypy`, then seeds, trains, runs `pytest -v` and the eval runner.
 
 ## Limits
 
 - The ledger is synthetic and seeded. No real bank data is included.
 - The default LLM provider is a local Ollama server. If a call fails, FinVigil silently uses deterministic fallback text and marks the model as `-fallback`. The eval run in CI does not set the offline mode, so it uses this fallback.
 - The budgets are not hard caps. The ledger analyst, risk scorer and case writer always run, so a very low limit can be exceeded.
-- `case_file_sha256` covers the case ID, account, score, model version, cited transactions and recommended action. It does not cover the summary text, key findings or policy citations.
+- `case_file_sha256` covers every CaseFile field except the digest itself, including claims and citation order. Version 1 hashes sorted-key UTF-8 JSON. Approval and rejection recompute it from the checkpoint. For pending cases with older hashes, start a new investigation and review the new file before deciding.
 - Token counts in offline mode are a regex estimate. Costs are computed from configured per-1k-token prices, not from provider bills.
 - The SQL read-only transaction and the 2000 ms statement timeout apply only on PostgreSQL. SQLite connections are read-only (`PRAGMA query_only`), but they have no statement timeout.
 - Checkpoints are stored as a tagged JSON envelope of plain data (strings, bytes, tuples, lists and dicts). Inner channel values stay as LangGraph serde tuples. Loading never unpickles a row. A legacy pickle row, a truncated payload, a hostile payload, a dict with a list key, very deep nesting, or a text column is skipped with a warning for that thread only, and other threads still load. SQLite WAL mode is enabled on every checkpoint connection.

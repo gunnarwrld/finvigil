@@ -8,7 +8,9 @@ from data.seed_ledger import seed_database
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from finvigil.agents.graph import build_investigation_graph
 from finvigil.api.app import app
+from finvigil.auth import compute_case_file_hash
 from finvigil.config import settings
 from finvigil.db.models import Account, AuditActionLog
 from finvigil.db.session import session_scope
@@ -100,3 +102,29 @@ def test_four_eyes(monkeypatch: pytest.MonkeyPatch) -> None:
         ).status_code
         == 200
     )
+
+
+def test_full_case_hash() -> None:
+    digest = create("full")
+    case = client.get(base + "/full", headers=auth).json()["case_file"]
+    assert compute_case_file_hash(dict(reversed(case.items()))) == digest
+    assert compute_case_file_hash({**case, "case_file_sha256": "0" * 64}) == digest
+    for field in case.keys() - {"case_file_sha256"}:
+        edited = {**case, field: "edited"}
+        assert compute_case_file_hash(edited) != digest, field
+    case["claims"][0]["text"] += " edited"
+    assert compute_case_file_hash(case) != digest
+
+
+def test_saved_case_edit_invalidates_review() -> None:
+    digest = create("edited")
+    case = client.get(base + "/edited", headers=auth).json()["case_file"]
+    case["executive_summary"] += " changed"
+    graph = build_investigation_graph()
+    graph.update_state(
+        {"configurable": {"thread_id": "edited"}}, {"case_file": case}, as_node="case_writer"
+    )
+    assert decide("edited", digest, "stale") == 409
+    assert decide("edited", compute_case_file_hash(case), "new") == 409
+    with session_scope() as session:
+        assert session.scalar(select(AuditActionLog)) is None

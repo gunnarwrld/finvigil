@@ -14,15 +14,13 @@ from finvigil.config import settings
 
 def compute_case_file_hash(case_file: dict[str, Any]) -> str:
     """Compute a deterministic SHA-256 digest binding an approval to the exact CaseFile reviewed."""
-    canonical_fields = {
-        "case_id": case_file.get("case_id"),
-        "account_id": case_file.get("account_id"),
-        "risk_score": case_file.get("risk_score"),
-        "model_version": case_file.get("model_version"),
-        "cited_transaction_ids": sorted(str(x) for x in case_file.get("cited_transaction_ids", [])),
-        "recommended_action": case_file.get("recommended_action"),
-    }
-    serialized = json.dumps(canonical_fields, sort_keys=True, separators=(",", ":"))
+    content = {key: value for key, value in case_file.items() if key != "case_file_sha256"}
+    serialized = json.dumps(
+        {"hash_version": 1, "case_file": content},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 

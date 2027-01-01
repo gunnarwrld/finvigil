@@ -20,6 +20,7 @@ from finvigil.agents.policy_researcher import policy_researcher_node
 from finvigil.agents.risk_scorer import risk_scorer_node
 from finvigil.agents.state import InvestigationState
 from finvigil.agents.supervisor import supervisor_node
+from finvigil.auth import compute_case_file_hash
 from finvigil.config import settings
 from finvigil.observability import (
     INVESTIGATION_COST_HISTOGRAM,
@@ -333,9 +334,12 @@ def resume_investigation_after_approval(
 
         saved_case_file = snapshot.values.get("case_file") or {}
         expected_hash = str(saved_case_file.get("case_file_sha256", ""))
-        if not expected_hash or not hmac.compare_digest(
-            case_file_sha256.strip().encode("utf-8"),
-            expected_hash.encode("utf-8"),
+        digest = compute_case_file_hash(saved_case_file).encode()
+        if (
+            not hmac.compare_digest(case_file_sha256.encode(), digest)
+            or not hmac.compare_digest(expected_hash.encode(), digest)
+            or saved_case_file.get("case_id") != case_id
+            or saved_case_file.get("account_id") != snapshot.values.get("account_id")
         ):
             raise CaseHashMismatchError(
                 f"Case file SHA-256 mismatch for case '{case_id}': approval must bind to exact reviewed CaseFile."

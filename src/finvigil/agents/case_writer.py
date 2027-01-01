@@ -184,16 +184,6 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
         span.set_attribute("gen_ai.usage.output_tokens", llm_resp.output_tokens)
         span.set_attribute("finvigil.recommended_action", recommended_action)
 
-        draft_dict = {
-            "case_id": case_id,
-            "account_id": account_id,
-            "risk_score": risk_score,
-            "model_version": model_version,
-            "cited_transaction_ids": cited_txs,
-            "recommended_action": recommended_action,
-        }
-        case_hash = compute_case_file_hash(draft_dict)
-
         ledger_rows = list(ledger_findings.get("transactions") or [])
         built_claims, claims_omitted = build_case_claims(
             executive_summary=llm_resp.content,
@@ -220,12 +210,13 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
             prompt_injection_detected=prompt_injection_detected,
             recommended_action=recommended_action,
             requires_human_approval=requires_approval,
-            case_file_sha256=case_hash,
+            case_file_sha256="0" * 64,  # Excluded from the digest of the validated fields.
             llm_model_used=llm_resp.model_used,
             budget_exhausted_warning=updated_budget.exhausted_reason,
             claims=checked_claims,
             claims_omitted=claims_omitted,
         )
+        case_file.case_file_sha256 = compute_case_file_hash(case_file.model_dump())
 
         trace_events = list(state.get("trace_events", []))
         trace_events.append(
@@ -234,7 +225,7 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
                 "agent": "case_writer",
                 "model": llm_resp.model_used,
                 "summary": (
-                    f"Drafted CaseFile {case_id} (sha256={case_hash[:12]}...): "
+                    f"Drafted CaseFile {case_id} (sha256={case_file.case_file_sha256[:12]}...): "
                     f"action={recommended_action}, risk_score={risk_score:.4f}, "
                     f"citations={len(cited_txs)} txs / {len(cited_policies)} policies."
                 ),
