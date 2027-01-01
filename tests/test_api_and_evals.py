@@ -224,3 +224,15 @@ def test_atomic_case_creation() -> None:
 
     with ThreadPoolExecutor(2) as pool:
         assert sorted(pool.map(create, range(2))) == [200, 409]
+
+
+def test_failed_run_releases_the_case_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unavailable(*_: object, **__: object) -> None:
+        raise RuntimeError("ledger unavailable")
+
+    with monkeypatch.context() as broken:
+        broken.setattr("finvigil.agents.graph.supervisor_node", unavailable)
+        with pytest.raises(RuntimeError, match="ledger unavailable"):
+            run_investigation("account 2048", case_id="retry")
+    assert get_checkpointed_state("retry") is None
+    assert run_investigation("account 2048", case_id="retry")["case_id"] == "retry"

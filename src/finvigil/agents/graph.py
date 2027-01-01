@@ -300,7 +300,12 @@ def run_investigation(
         raise CaseAlreadyExistsError(f"Case '{resolved_case_id}' already exists.")
     graph = build_investigation_graph(checkpointer=saver)
     config: RunnableConfig = {"configurable": {"thread_id": resolved_case_id}}
-    final_state: InvestigationState = graph.invoke(initial_state, config=config)
+    try:
+        final_state: InvestigationState = graph.invoke(initial_state, config=config)
+    except Exception:
+        # An unfinished run has nothing to review. Free its ID so the caller can try again.
+        saver.delete_thread(resolved_case_id)
+        raise
 
     case_file = final_state.get("case_file") or {}
     rec_action = str(case_file.get("recommended_action", "UNKNOWN"))
