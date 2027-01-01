@@ -16,5 +16,5 @@ Goal: Harden security, checkpointing, streaming, CI gates, and test coverage for
 ## Done when
 - All planned tasks (T01–T08) are marked `done` with small, reviewable commits.
 - `ruff check src ml data evals tests`, `mypy src ml data evals tests`, and `pytest -v` pass with zero errors.
-- `python -m evals.runner` passes the 60-case holdout gate (`>= 90%` pass rate, precision `>= 90%`, recall `>= 85%`).
+- `python -m evals.runner` passes the 65-case holdout gate (`>= 90%` pass rate, precision `>= 90%`, recall `>= 85%`).
 - No hardcoded local paths, unsafe checkpoint deserialization, or production demo auth tokens remain.

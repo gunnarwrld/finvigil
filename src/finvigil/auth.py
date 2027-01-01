@@ -16,7 +16,7 @@ def compute_case_file_hash(case_file: dict[str, Any]) -> str:
     """Compute a deterministic SHA-256 digest binding an approval to the exact CaseFile reviewed."""
     content = {key: value for key, value in case_file.items() if key != "case_file_sha256"}
     serialized = json.dumps(
-        {"hash_version": 1, "case_file": content},
+        {"hash_version": 3, "case_file": content},
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),

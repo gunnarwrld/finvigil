@@ -19,6 +19,7 @@ from sklearn.metrics import (
 )
 from sklearn.preprocessing import StandardScaler
 from sqlalchemy import select
+from xgboost import DMatrix
 from xgboost.sklearn import XGBClassifier
 
 from finvigil.config import PROJECT_ROOT, settings
@@ -170,7 +171,16 @@ def train_and_register_model(
 
     xgb_clf.save_model(str(target_artifact))
 
+    validation = DMatrix(x_val, feature_names=list(FEATURE_NAMES))
+    effects = xgb_clf.get_booster().predict(validation, pred_contribs=True, strict_shape=True)
+    mean_absolute = np.abs(effects[:, 0, :-1]).mean(axis=0, dtype=np.float64)
+    importance = dict(zip(FEATURE_NAMES, map(float, mean_absolute), strict=True))
     metadata: dict[str, Any] = {
+        "global_feature_importance_shap": importance,
+        "shap_warnings": [
+            f"{name} has near-zero mean absolute contribution on validation data"
+            for name, value in importance.items() if value < 1e-6
+        ],
         "model_version": settings.risk_model_version,
         "feature_names": list(FEATURE_NAMES),
         "freeze_threshold": settings.freeze_risk_threshold,
