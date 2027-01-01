@@ -147,6 +147,8 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
         )
     for indicator in indicators:
         key_findings.append(f"Rule indicator (not a model driver): {indicator}")
+    for note in ledger_findings.get("historical_notes", []):
+        key_findings.append(str(note))
     if cited_txs_truncated:
         key_findings.append(
             f"Showing {len(cited_txs)} of {total_tx_count} eligible transactions in the case "

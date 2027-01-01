@@ -579,3 +579,146 @@ def test_ledger_analyst_pagination_tied_steps_border_split_memo_and_cutoff(
         "TX-TIE-04" in hit and "TX-TIE-05" in hit
         for hit in cutoff_findings["injection_evidence"]
     )
+
+
+def test_historical_investigation_excludes_future_alerts_and_current_balance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Account 4471 at step 112 sees EUR 30,500 and no future drain, while step 114 sees the drain."""
+    from collections.abc import Callable
+
+    from data.seed_ledger import seed_database
+
+    from finvigil.db.models import AmlAlert
+    from finvigil.llm import LLMResponse
+
+    db_url = f"sqlite:///{tmp_path / 'hist_ledger.db'}"
+    seed_database(db_url=db_url, seed=42)
+
+    # Add an untimed alert (no step_hour) on account 4471 to verify unknown timing is excluded historically
+    with session_scope(db_url, readonly=False) as session:
+        session.add(
+            AmlAlert(
+                alert_id="ALT-4471-UNTIMED",
+                account_id="4471",
+                trigger_rule="MANUAL_UNTIMED_NOTE",
+                severity="MEDIUM",
+                alert_summary="Untimed manual review note without step timestamp.",
+            )
+        )
+
+    analyst_prompts_112: list[str] = []
+    policy_prompts_112: list[str] = []
+    writer_prompts_112: list[str] = []
+
+    def _capture(bucket: list[str]) -> Callable[..., LLMResponse]:
+        def _stub(*, system_prompt: str, user_prompt: str, fallback_output: str) -> LLMResponse:
+            bucket.append(user_prompt)
+            return LLMResponse(fallback_output, None, 10, 10, "offline", False)
+
+        return _stub
+
+    with monkeypatch.context() as mp:
+        mp.setattr("finvigil.agents.ledger_analyst.invoke_llm", _capture(analyst_prompts_112))
+        mp.setattr("finvigil.agents.policy_researcher.invoke_llm", _capture(policy_prompts_112))
+        mp.setattr("finvigil.agents.case_writer.invoke_llm", _capture(writer_prompts_112))
+
+        state_112 = run_investigation(
+            "Investigate account 4471 historically at step 112",
+            account_id="4471",
+            case_id="CASE-4471-HIST-112",
+            as_of_step=112,
+            db_url=db_url,
+            checkpoint_file=tmp_path / "cp_hist_112.sqlite",
+        )
+
+    findings_112 = state_112["ledger_findings"]
+    case_112 = state_112["case_file"]
+    assert findings_112 is not None and case_112 is not None
+
+    assert findings_112["tx_ids"] == ["TX-4471-001", "TX-4471-002", "TX-4471-003"]
+    assert findings_112["account"]["balance_cents"] == 3_050_000
+    assert findings_112["account"]["balance_eur"] == 30_500.0
+    assert "flagged_reason" not in findings_112["account"]
+    assert "status" not in findings_112["account"]
+    assert findings_112["alerts"] == []
+    assert any("not available" in note.lower() for note in findings_112.get("historical_notes", []))
+
+    # Neither prompts nor findings nor case file at step 112 may leak the later cash-out or drain alert
+    leaked_tokens = (
+        "CASH_OUT",
+        "39,450",
+        "39450",
+        "97.6%",
+        "RAPID_CASH_OUT_DRAIN",
+        "ALT-4471-02",
+        "ALT-4471-UNTIMED",
+    )
+    all_112_text = " ".join(
+        [
+            *analyst_prompts_112,
+            *policy_prompts_112,
+            *writer_prompts_112,
+            json.dumps(findings_112, default=str),
+            json.dumps(case_112, default=str),
+        ]
+    )
+    for token in leaked_tokens:
+        assert token not in all_112_text, f"Leaked future/untimed token {token!r} at step 112"
+
+    # At step 114, the cash-out and its drain alert are available (still excluding the untimed alert)
+    state_114 = run_investigation(
+        "Investigate account 4471 historically at step 114",
+        account_id="4471",
+        case_id="CASE-4471-HIST-114",
+        as_of_step=114,
+        db_url=db_url,
+        checkpoint_file=tmp_path / "cp_hist_114.sqlite",
+    )
+    findings_114 = state_114["ledger_findings"]
+    case_114 = state_114["case_file"]
+    assert findings_114 is not None and case_114 is not None
+    assert len(findings_114["tx_ids"]) == 5
+    assert "TX-4471-005" in findings_114["tx_ids"]
+    assert findings_114["account"]["balance_cents"] == 95_000
+    assert findings_114["account"]["balance_eur"] == 950.0
+    alert_ids_114 = [a["alert_id"] for a in findings_114["alerts"]]
+    assert "ALT-4471-01" in alert_ids_114
+    assert "ALT-4471-02" in alert_ids_114
+    assert "ALT-4471-UNTIMED" not in alert_ids_114
+    assert any("ALT-4471-02" in f for f in case_114["key_findings"])
+
+    # Cutoff before the first transaction (step 109): current balance must NOT be substituted
+    state_109 = run_investigation(
+        "Investigate account 4471 before first transaction",
+        account_id="4471",
+        case_id="CASE-4471-HIST-109",
+        as_of_step=109,
+        db_url=db_url,
+        checkpoint_file=tmp_path / "cp_hist_109.sqlite",
+    )
+    findings_109 = state_109["ledger_findings"]
+    case_109 = state_109["case_file"]
+    assert findings_109 is not None and case_109 is not None
+    assert findings_109["tx_ids"] == []
+    assert findings_109["account"]["balance_cents"] is None
+    assert findings_109["account"]["balance_eur"] is None
+    assert findings_109["alerts"] == []
+    assert any("balance" in f.lower() and "not available" in f.lower() for f in case_109["key_findings"])
+
+    # Normal investigation without cutoff retains current account fields and all alerts (including untimed)
+    state_current = run_investigation(
+        "Investigate account 4471 current state",
+        account_id="4471",
+        case_id="CASE-4471-CURRENT",
+        db_url=db_url,
+        checkpoint_file=tmp_path / "cp_current.sqlite",
+    )
+    findings_current = state_current["ledger_findings"]
+    assert findings_current is not None
+    assert findings_current["account"]["balance_cents"] == 95_000
+    assert findings_current["account"]["flagged_reason"] is not None
+    assert findings_current["account"]["status"] == "ACTIVE"
+    current_alert_ids = {a["alert_id"] for a in findings_current["alerts"]}
+    assert {"ALT-4471-01", "ALT-4471-02", "ALT-4471-UNTIMED"}.issubset(current_alert_ids)

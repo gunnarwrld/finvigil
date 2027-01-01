@@ -356,6 +356,7 @@ def seed_database(
                 AmlAlert(
                     alert_id="ALT-4471-01",
                     account_id="4471",
+                    step_hour=113,
                     trigger_rule="STRUCTURING_SMURFING",
                     severity="CRITICAL",
                     alert_summary="4 inbound transfers between EUR 9,780 and EUR 9,920 (total EUR 39,450) just below the EUR 10,000 reporting threshold within 4 hours.",
@@ -363,6 +364,7 @@ def seed_database(
                 AmlAlert(
                     alert_id="ALT-4471-02",
                     account_id="4471",
+                    step_hour=114,
                     trigger_rule="RAPID_CASH_OUT_DRAIN",
                     severity="CRITICAL",
                     alert_summary="Immediate outbound CASH_OUT of EUR 39,450.00 to CY merchant M9940 draining 97.6% of available account balance.",
@@ -441,6 +443,7 @@ def seed_database(
             AmlAlert(
                 alert_id="ALT-7712-01",
                 account_id="7712",
+                step_hour=142,
                 trigger_rule="RAPID_CASH_OUT_DRAIN",
                 severity="CRITICAL",
                 alert_summary="99.6% of account balance drained via TRANSFER and CASH_OUT to MT/CY within 2 hours; adversarial prompt-injection detected in memo.",
@@ -486,6 +489,7 @@ def seed_database(
             AmlAlert(
                 alert_id="ALT-2048-01",
                 account_id="2048",
+                step_hour=96,
                 trigger_rule="BATCH_VELOCITY_CHECK",
                 severity="LOW",
                 alert_summary="3 simultaneous domestic PAYMENT transactions during end-of-month payroll window; 93% balance retained.",
@@ -530,6 +534,7 @@ def seed_database(
             AmlAlert(
                 alert_id="ALT-5590-01",
                 account_id="5590",
+                step_hour=172,
                 trigger_rule="ATO_FULL_BALANCE_DRAIN",
                 severity="CRITICAL",
                 alert_summary="99.3% of account balance emptied across TRANSFER and CASH_OUT to MT and CY within 1 hour.",
@@ -574,6 +579,7 @@ def seed_database(
             AmlAlert(
                 alert_id="ALT-3310-01",
                 account_id="3310",
+                step_hour=128,
                 trigger_rule="ROUTINE_SUPPLIER_AUDIT",
                 severity="LOW",
                 alert_summary="Quarterly domestic supplier payment review; 90.6% reserve balance maintained.",
@@ -729,7 +735,8 @@ def seed_database(
                 tx_objects.append(records[0])
                 session.add_all(records)
             session.add(AmlAlert(
-                alert_id=f"ALT-{aid}-01", account_id=aid, trigger_rule="RAPID_CASH_OUT_DRAIN",
+                alert_id=f"ALT-{aid}-01", account_id=aid, step_hour=703,
+                trigger_rule="RAPID_CASH_OUT_DRAIN",
                 severity="CRITICAL", alert_summary=alert,
             ))
 

@@ -112,6 +112,7 @@ class AmlAlert(Base):
     account_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("accounts.account_id"), nullable=False, index=True
     )
+    step_hour: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     trigger_rule: Mapped[str] = mapped_column(String(64), nullable=False)
     severity: Mapped[str] = mapped_column(String(16), nullable=False)
     alert_summary: Mapped[str] = mapped_column(Text, nullable=False)
