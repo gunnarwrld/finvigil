@@ -39,6 +39,11 @@ def risk_scorer_node(state: InvestigationState) -> dict[str, Any]:
         span.set_attribute("finvigil.model_version", score_res.model_version)
         span.set_attribute("finvigil.risk_score", score_res.risk_score)
         span.set_attribute("finvigil.risk_band", score_res.risk_band)
+        span.set_attribute("finvigil.explanation_method", score_res.explanation_method)
+        if score_res.reason_codes:
+            top = score_res.reason_codes[0]
+            span.set_attribute("finvigil.top_feature", top.feature)
+            span.set_attribute("finvigil.top_contribution", top.contribution)
         span.set_attribute("gen_ai.usage.input_tokens", in_tok)
         span.set_attribute("gen_ai.usage.output_tokens", out_tok)
 

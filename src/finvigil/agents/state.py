@@ -6,6 +6,8 @@ from typing import Any, Literal, TypedDict
 
 from pydantic import BaseModel, Field, model_validator
 
+from finvigil.tools.risk_model import ReasonCode
+
 
 class CaseClaim(BaseModel):
     """One case-file claim with the citation it relies on and a support verdict."""
@@ -38,6 +40,11 @@ class CaseFile(BaseModel):
     budget_exhausted_warning: str | None = None
     claims: list[CaseClaim] = Field(default_factory=list)
     claims_omitted: int = 0
+    reason_codes: list[ReasonCode] = Field(default_factory=list)
+    explanation_method: Literal["xgboost_treeshap", "unavailable"] = "unavailable"
+    rule_indicators: list[str] = Field(default_factory=list)
+    narrative_guard_passed: bool = False
+    narrative_guard_reasons: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_freeze_consistency(self) -> CaseFile:

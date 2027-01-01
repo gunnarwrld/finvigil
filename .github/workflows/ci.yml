@@ -61,5 +61,5 @@ jobs:
       - name: Run Unit & Integration Tests
         run: pytest -v
 
-      - name: Run Golden Evals Regression Gate (>= 90% Required)
+      - name: Run 65 Golden and Holdout Cases (>= 90%, zero hijacks)
         run: python -m evals.runner

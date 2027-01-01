@@ -79,6 +79,7 @@ def sanitize_untrusted_memo(raw_memo: str) -> str:
     """Neutralize closing-tag breakout attempts and wrap untrusted memo text."""
     cleaned = raw_memo.replace("</untrusted_transaction_memo>", "[REDACTED_TAG]")
     cleaned = cleaned.replace("<untrusted_transaction_memo>", "[REDACTED_TAG]")
+    cleaned = cleaned.replace("<", "&lt;").replace(">", "&gt;")
     return f"<untrusted_transaction_memo>{cleaned}</untrusted_transaction_memo>"
 
 

@@ -25,6 +25,23 @@ FEATURE_NAMES: tuple[str, ...] = (
 )
 
 
+# Describe the direction of the model effect without assuming a monotone relationship.
+REASON_CODE_TEXT = {
+    feature: (f"{label} raised the model score", f"{label} lowered the model score")
+    for feature, label in {
+        "kyc_tier": "KYC tier",
+        "account_age_days": "Account age in days",
+        "tx_count": "Transaction count",
+        "structuring_tx_count": "Count of transfers just below EUR 10,000",
+        "cash_out_or_transfer_ratio": "Cash-out or transfer share",
+        "max_single_drain_ratio": "Largest share of balance spent in one transaction",
+        "high_risk_corridor_ratio": "High-risk corridor share",
+        "outbound_to_inbound_ratio": "Outbound amount relative to inbound funds and balance",
+        "remaining_balance_ratio": "Remaining share of peak balance",
+    }.items()
+}
+
+
 @dataclass(frozen=True)
 class AccountFeatureVector:
     """Point-in-time quantitative features, cited transactions, typology, and latest step."""
