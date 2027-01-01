@@ -1,5 +1,7 @@
 """State transitions and ledger effects of officer decisions."""
 
+import hashlib
+import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -128,3 +130,18 @@ def test_saved_case_edit_invalidates_review() -> None:
     assert decide("edited", compute_case_file_hash(case), "new") == 409
     with session_scope() as session:
         assert session.scalar(select(AuditActionLog)) is None
+
+
+def test_prior_digest_requires_review() -> None:
+    create("prior")
+    case = client.get(base + "/prior", headers=auth).json()["case_file"]
+    for field in ("case_file_sha256", "narrative_guard_passed", "narrative_guard_reasons"):
+        case.pop(field)
+    old = json.dumps({"hash_version": 1, "case_file": case}, ensure_ascii=False,
+                     sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(old.encode()).hexdigest()
+    case["case_file_sha256"] = digest
+    build_investigation_graph().update_state(
+        {"configurable": {"thread_id": "prior"}}, {"case_file": case}, as_node="case_writer"
+    )
+    assert decide("prior", digest, "stale") == 409

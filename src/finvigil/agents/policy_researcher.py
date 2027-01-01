@@ -7,6 +7,7 @@ from typing import Any
 
 from finvigil.agents.budget import BudgetSnapshot
 from finvigil.agents.state import InvestigationState
+from finvigil.agents.untrusted_text import MARKER_INSTRUCTION, normalise, spotlight
 from finvigil.llm import invoke_llm
 from finvigil.observability import trace_agent_step
 from finvigil.tools.policy_retriever import retrieve_aml_policies
@@ -23,7 +24,7 @@ def policy_researcher_node(state: InvestigationState) -> dict[str, Any]:
     risk_assessment = state.get("risk_assessment") or {}
 
     alert_rules = " ".join(
-        str(a.get("trigger_rule", "")) + " " + str(a.get("alert_summary", ""))
+        str(a.get("trigger_rule", "")) + " " + normalise(str(a.get("alert_summary", "")))
         for a in ledger_findings.get("alerts", [])
     )
     drivers = " ".join(risk_assessment.get("top_risk_drivers", []))
@@ -45,10 +46,10 @@ def policy_researcher_node(state: InvestigationState) -> dict[str, Any]:
             f"{c.chunk_id} ({c.celex_or_source_ref})" for c in citations
         )
         llm_resp = invoke_llm(
-            system_prompt="Select and summarize applicable EU AMLR, PSD2, FATF, and EU AI Act provisions.",
+            system_prompt="Select and summarize applicable EU AMLR, PSD2, FATF, and EU AI Act provisions." + MARKER_INSTRUCTION,
             user_prompt=json.dumps(
                 {
-                    "rag_query": rag_query,
+                    "rag_query": spotlight(rag_query, "rag_query"),
                     "retrieved_chunks": [c.model_dump() for c in citations],
                 }
             ),

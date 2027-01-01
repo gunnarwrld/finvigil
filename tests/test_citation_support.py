@@ -375,9 +375,9 @@ def test_eval_suite_reports_citation_support_rate(
     summary = run_eval_suite(
         db_url=seeded_environment,
         checkpoint_file=tmp_path / "citation_eval_cp.sqlite",
-        include_60_case_holdout=False,
+        include_holdout=False,
     )
-    assert summary["total_cases"] == 10
+    assert summary["total_cases"] == 15
     assert "citation_support_rate" in summary
     assert summary["citation_total_claims"] > 0
     assert "citation_omitted_statements" in summary

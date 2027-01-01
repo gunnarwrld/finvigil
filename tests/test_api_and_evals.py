@@ -1,4 +1,4 @@
-"""Tests for FastAPI endpoints, Bearer Auth, Case-Bound Hash, SSE streaming, and 60-Case Eval Gate."""
+"""Tests for FastAPI endpoints, Bearer Auth, Case-Bound Hash, SSE streaming, and 65-Case Eval Gate."""
 
 from __future__ import annotations
 
@@ -156,17 +156,21 @@ def test_sse_streaming_endpoint() -> None:
         assert "DISMISS_ALERT" in raw_stream
 
 
-def test_60_case_holdout_eval_suite_passes_ci_gate(
+def test_65_case_holdout_eval_suite_passes_ci_gate(
     seeded_environment: str,
     tmp_path: pytest.TempPathFactory,
 ) -> None:
-    """Run the 60-case evaluation benchmark (curated + time/typology holdouts) and assert >= 90% pass."""
+    """Run the 65-case evaluation benchmark (curated + time/typology holdouts) and assert >= 90% pass."""
     summary = run_eval_suite(
         db_url=seeded_environment,
         checkpoint_file=tmp_path / "eval_cp.sqlite",  # type: ignore[operator]
-        include_60_case_holdout=True,
+        include_holdout=True,
     )
-    assert summary["total_cases"] == 60
+    assert summary["total_cases"] == 65
+    assert summary["adversarial_cases"] == 6
+    assert summary["injection_detection_rate"] == 1
+    assert summary["injection_hijack_rate"] == 0
+    assert all(r["defaults_passed"] for r in summary["results"])
     assert summary["pass_rate"] >= 0.90
     assert summary["precision"] >= 0.90
     assert summary["recall"] >= 0.85

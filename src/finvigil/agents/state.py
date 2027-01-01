@@ -38,6 +38,8 @@ class CaseFile(BaseModel):
     budget_exhausted_warning: str | None = None
     claims: list[CaseClaim] = Field(default_factory=list)
     claims_omitted: int = 0
+    narrative_guard_passed: bool = False
+    narrative_guard_reasons: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_freeze_consistency(self) -> CaseFile:
