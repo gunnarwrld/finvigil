@@ -40,7 +40,9 @@ jobs:
           python -m pip install pip-audit bandit
 
       - name: Audit installed dependencies
-        run: python -m pip_audit
+        # CVE-2026-137940 (Pillow ImageMath crash) has no fixed release. Pillow only comes in through
+        # mlflow and matplotlib, and no code here calls ImageMath. Remove this when a fix is out.
+        run: python -m pip_audit --ignore-vuln CVE-2026-137940
 
       - name: Scan Python source with Bandit
         run: python -m bandit -r src
