@@ -9,6 +9,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from finvigil.db.models import Account, Transaction
+from finvigil.ledger_client import UNSETTLED_PAYMENT_TYPOLOGY
 
 HIGH_RISK_COUNTRIES = {"CY", "MT", "EE", "LV", "LT"}
 
@@ -73,7 +74,8 @@ def extract_account_features(
         or_(
             Transaction.sender_account_id == account_id,
             Transaction.receiver_account_id == account_id,
-        )
+        ),
+        Transaction.typology != UNSETTLED_PAYMENT_TYPOLOGY,
     )
     if as_of_step is not None:
         stmt = stmt.where(Transaction.step_hour <= as_of_step)

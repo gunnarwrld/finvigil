@@ -12,6 +12,7 @@ from finvigil.agents.state import InvestigationState
 from finvigil.agents.untrusted_text import MARKER_INSTRUCTION, detect, ledger_id, spotlight
 from finvigil.config import settings
 from finvigil.ledger_client import (
+    UNSETTLED_PAYMENT_TYPOLOGY,
     JavaLedgerReadOnlyClient,
     sync_account_view_into_finvigil,
     sync_from_java_ledger_postgres,
@@ -63,7 +64,10 @@ def ledger_analyst_node(state: InvestigationState) -> dict[str, Any]:
             "SELECT alert_id, trigger_rule, severity, alert_summary "
             "FROM aml_alerts WHERE account_id = :account_id ORDER BY alert_id ASC"
         )
-        tx_params: dict[str, Any] = {"account_id": account_id}
+        tx_params: dict[str, Any] = {
+            "account_id": account_id,
+            "unsettled_typology": UNSETTLED_PAYMENT_TYPOLOGY,
+        }
         if as_of_step is None:
             tx_sql = (
                 "SELECT tx_id, step_hour, tx_type, amount_cents, amount_eur, sender_account_id, "
@@ -71,6 +75,7 @@ def ledger_analyst_node(state: InvestigationState) -> dict[str, Any]:
                 "counterparty_country, channel, memo, is_flagged_aml "
                 "FROM transactions "
                 "WHERE (sender_account_id = :account_id OR receiver_account_id = :account_id) "
+                "AND typology != :unsettled_typology "
                 "ORDER BY step_hour ASC, tx_id ASC"
             )
         else:
@@ -81,6 +86,7 @@ def ledger_analyst_node(state: InvestigationState) -> dict[str, Any]:
                 "counterparty_country, channel, memo, is_flagged_aml "
                 "FROM transactions "
                 "WHERE (sender_account_id = :account_id OR receiver_account_id = :account_id) "
+                "AND typology != :unsettled_typology "
                 "AND step_hour <= :as_of_step "
                 "ORDER BY step_hour ASC, tx_id ASC"
             )

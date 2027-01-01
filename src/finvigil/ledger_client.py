@@ -3,16 +3,161 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, select, text
+from sqlalchemy.orm import Session
 
 from finvigil.config import settings
 from finvigil.db.models import Account, AmlAlert, JournalEntry, Posting, Transaction
 from finvigil.db.session import session_scope
+
+UNSETTLED_PAYMENT_TYPOLOGY = "PAYMENTS_LAB_UNSETTLED"
+
+
+@dataclass(frozen=True)
+class PaymentStatusPolicy:
+    """Settlement and alert visibility rule for a Java payments-lab payment status."""
+
+    normalized_status: str
+    is_settled: bool
+    requires_alert: bool
+    alert_severity: str | None = None
+
+
+def classify_java_payment_status(status: str | None) -> PaymentStatusPolicy:
+    """Classify a Java payments-lab payment status using one rule across both import paths.
+
+    Only POSTED payments settle into transactions. DECLINED, REVIEW_REQUIRED, REVERSED,
+    and any unknown status are treated as not settled and remain visible as alerts.
+    """
+    normalized = (status or "").strip().upper() or "UNKNOWN"
+    if normalized == "POSTED":
+        return PaymentStatusPolicy(
+            normalized_status=normalized,
+            is_settled=True,
+            requires_alert=False,
+            alert_severity=None,
+        )
+    if normalized == "REVERSED":
+        return PaymentStatusPolicy(
+            normalized_status=normalized,
+            is_settled=False,
+            requires_alert=True,
+            alert_severity="MEDIUM",
+        )
+    return PaymentStatusPolicy(
+        normalized_status=normalized,
+        is_settled=False,
+        requires_alert=True,
+        alert_severity="HIGH",
+    )
+
+
+def _payment_alert_id(payment_id: str) -> str:
+    """Build a stable alert_id within AmlAlert.alert_id's 48-character column limit."""
+    candidate = f"ALT-PL-{payment_id}"
+    if len(candidate) <= 48:
+        return candidate
+    return f"ALT-PL-{hashlib.sha256(payment_id.encode()).hexdigest()[:32]}"
+
+
+def _find_payment_alert(session: Session, payment_id: str) -> AmlAlert | None:
+    """Locate an existing payment alert under either the stable ID or the legacy 8-char ID."""
+    stable_id = _payment_alert_id(payment_id)
+    alert = session.get(AmlAlert, stable_id)
+    if alert is not None:
+        return alert
+    legacy_id = f"ALT-PL-{payment_id[:8]}"
+    if legacy_id != stable_id:
+        legacy = session.get(AmlAlert, legacy_id)
+        if legacy is not None and payment_id in legacy.alert_summary:
+            return legacy
+    return None
+
+
+def _upsert_payment_alert(
+    session: Session,
+    *,
+    payment_id: str,
+    account_id: str,
+    amount_cents: int,
+    policy: PaymentStatusPolicy,
+    decline_reason: str | None,
+    flagged_settled: bool,
+    seen_alert_ids: set[str],
+) -> None:
+    """Maintain alert visibility for non-settled attempts and clear stale waiting alerts once posted."""
+    existing = _find_payment_alert(session, payment_id)
+    amount_str = f"EUR {amount_cents / 100.0:,.2f}"
+
+    if not policy.is_settled:
+        rule = f"PAYMENTS_LAB_{policy.normalized_status}"[:64]
+        reason_text = decline_reason or "none"
+        summary = (
+            f"Java payments-lab payment {payment_id} of {amount_str} has status "
+            f"{policy.normalized_status} (not settled; reason={reason_text})."
+        )
+        if existing is not None:
+            existing.account_id = account_id
+            existing.trigger_rule = rule
+            existing.severity = policy.alert_severity or "HIGH"
+            existing.alert_summary = summary
+            return
+        alert_id = _payment_alert_id(payment_id)
+        if alert_id in seen_alert_ids:
+            return
+        seen_alert_ids.add(alert_id)
+        session.add(
+            AmlAlert(
+                alert_id=alert_id,
+                account_id=account_id,
+                trigger_rule=rule,
+                severity=policy.alert_severity or "HIGH",
+                alert_summary=summary,
+                created_at=datetime.now(UTC),
+            )
+        )
+        return
+
+    # Settled (POSTED): update any prior waiting/pending alert so it no longer says it waits.
+    if existing is not None:
+        existing.account_id = account_id
+        existing.trigger_rule = "PAYMENTS_LAB_POSTED"
+        existing.severity = "HIGH" if flagged_settled else "LOW"
+        existing.alert_summary = (
+            f"Java payments-lab payment {payment_id} of {amount_str} is now POSTED and settled."
+        )
+    elif flagged_settled:
+        alert_id = _payment_alert_id(payment_id)
+        if alert_id in seen_alert_ids:
+            return
+        seen_alert_ids.add(alert_id)
+        session.add(
+            AmlAlert(
+                alert_id=alert_id,
+                account_id=account_id,
+                trigger_rule="PAYMENTS_LAB_POSTED",
+                severity="HIGH",
+                alert_summary=(
+                    f"Java payments-lab payment {payment_id} of {amount_str} "
+                    "is POSTED and flagged for AML review."
+                ),
+                created_at=datetime.now(UTC),
+            )
+        )
+
+
+def _mark_legacy_unsettled_transaction(session: Session, payment_id: str) -> None:
+    """Keep any previously stored row for an unsettled payment out of totals without deleting evidence."""
+    existing_tx = session.get(Transaction, payment_id)
+    if existing_tx is not None:
+        existing_tx.typology = UNSETTLED_PAYMENT_TYPOLOGY
+        existing_tx.is_flagged_aml = True
 
 
 class JavaLedgerEntryItem(BaseModel):
@@ -158,102 +303,151 @@ def sync_account_view_into_finvigil(
 ) -> str:
     """Ingest a read-only Java payments-lab account + entries/transfers into FinVigil for AML investigation."""
     with session_scope(target_db_url, readonly=False) as session:
+        known_accounts: set[str] = set()
+        seen_alert_ids: set[str] = set()
+
+        def _ensure_account(
+            acct_id: str,
+            *,
+            holder_name: str,
+            account_type: str = "RETAIL",
+            country_code: str = "EU",
+            kyc_tier: int = 1,
+            account_age_days: int = 60,
+            status: str = "ACTIVE",
+            balance_cents: int = 0,
+        ) -> Account | None:
+            if acct_id in known_accounts:
+                return session.get(Account, acct_id)
+            acct = session.get(Account, acct_id)
+            if acct is None:
+                acct = Account(
+                    account_id=acct_id,
+                    holder_name=holder_name,
+                    account_type=account_type,
+                    country_code=country_code,
+                    kyc_tier=kyc_tier,
+                    account_age_days=account_age_days,
+                    status=status,
+                    balance_cents=balance_cents,
+                    balance_eur=round(balance_cents / 100.0, 2),
+                    created_at=datetime.now(UTC),
+                )
+                session.add(acct)
+            known_accounts.add(acct_id)
+            return acct
+
         existing = session.get(Account, view.account_id)
         if existing is None:
-            existing = Account(
-                account_id=view.account_id,
+            _ensure_account(
+                view.account_id,
                 holder_name=view.holder_name,
-                account_type="RETAIL",
-                country_code="EU",
-                kyc_tier=1,
-                account_age_days=60,
                 status=view.status,
                 balance_cents=view.balance_cents,
-                balance_eur=round(view.balance_cents / 100.0, 2),
-                created_at=datetime.now(UTC),
             )
-            session.add(existing)
         else:
             existing.status = view.status
             existing.balance_cents = view.balance_cents
             existing.balance_eur = round(view.balance_cents / 100.0, 2)
+            known_accounts.add(view.account_id)
 
         for sys_id, sys_name in (
             ("SYSTEM-FUNDING", "payments-lab SYSTEM Funding"),
             ("EXTERNAL-COUNTERPARTY", "payments-lab Counterparty"),
         ):
-            if session.get(Account, sys_id) is None:
-                session.add(
-                    Account(
-                        account_id=sys_id,
-                        holder_name=sys_name,
-                        account_type="CORPORATE",
-                        country_code="CY",
-                        kyc_tier=2,
-                        account_age_days=365,
-                        status="ACTIVE",
-                        balance_cents=0,
-                        balance_eur=0.0,
-                        created_at=datetime.now(UTC),
-                    )
-                )
+            _ensure_account(
+                sys_id,
+                holder_name=sys_name,
+                account_type="CORPORATE",
+                country_code="CY",
+                kyc_tier=2,
+                account_age_days=365,
+            )
 
         # Map transfers if provided, otherwise synthesize from statement entries
+        seen_tx_ids: set[str] = set()
+        excluded_transfer_ids: set[str] = set()
         if transfers:
             for step_idx, tr in enumerate(transfers, start=100):
-                if session.get(Transaction, tr.transfer_id) is not None:
-                    continue
                 for cp_id in (tr.source_account_id, tr.destination_account_id):
-                    if session.get(Account, cp_id) is None:
-                        session.add(
-                            Account(
-                                account_id=cp_id,
-                                holder_name=f"payments-lab:{cp_id[:8]}",
-                                account_type="RETAIL",
-                                country_code="CY" if cp_id != view.account_id else "EU",
-                                kyc_tier=1,
-                                account_age_days=60,
-                                status="ACTIVE",
-                                balance_cents=0,
-                                balance_eur=0.0,
-                                created_at=datetime.now(UTC),
-                            )
-                        )
-                flagged = (
-                    tr.status in ("REVIEW_REQUIRED", "DECLINED")
-                    or (850_000 <= tr.amount_minor < 1_000_000)
-                    or tr.amount_minor >= 2_500_000
-                )
-                is_drain = tr.source_account_id == view.account_id and tr.amount_minor >= 2_500_000
-                session.add(
-                    Transaction(
-                        tx_id=tr.transfer_id,
-                        step_hour=step_idx,
-                        tx_type="CASH_OUT" if is_drain else "TRANSFER",
-                        amount_cents=tr.amount_minor,
-                        amount_eur=round(tr.amount_minor / 100.0, 2),
-                        sender_account_id=tr.source_account_id,
-                        receiver_account_id=tr.destination_account_id,
-                        sender_old_balance_cents=tr.amount_minor + view.balance_cents,
-                        sender_new_balance_cents=view.balance_cents,
-                        receiver_old_balance_cents=0,
-                        receiver_new_balance_cents=tr.amount_minor,
-                        sender_old_balance=round((tr.amount_minor + view.balance_cents) / 100.0, 2),
-                        sender_new_balance=round(view.balance_cents / 100.0, 2),
-                        receiver_old_balance=0.0,
-                        receiver_new_balance=round(tr.amount_minor / 100.0, 2),
-                        counterparty_country="CY" if is_drain else "EU",
-                        memo=tr.reference or f"payments-lab transfer ({tr.status})",
-                        is_flagged_aml=flagged,
-                        typology="PAYMENTS_LAB_TRANSFER",
-                        created_at=datetime.now(UTC),
+                    _ensure_account(
+                        cp_id,
+                        holder_name=f"payments-lab:{cp_id[:8]}",
+                        country_code="CY" if cp_id != view.account_id else "EU",
                     )
+                policy = classify_java_payment_status(tr.status)
+                if not policy.is_settled:
+                    excluded_transfer_ids.add(tr.transfer_id)
+                    _mark_legacy_unsettled_transaction(session, tr.transfer_id)
+                    _upsert_payment_alert(
+                        session,
+                        payment_id=tr.transfer_id,
+                        account_id=tr.source_account_id,
+                        amount_cents=tr.amount_minor,
+                        policy=policy,
+                        decline_reason=tr.decline_reason,
+                        flagged_settled=False,
+                        seen_alert_ids=seen_alert_ids,
+                    )
+                    continue
+
+                is_drain = tr.source_account_id == view.account_id and tr.amount_minor >= 2_500_000
+                flagged = (850_000 <= tr.amount_minor < 1_000_000) or is_drain
+                existing_tx = session.get(Transaction, tr.transfer_id)
+                if existing_tx is None and tr.transfer_id not in seen_tx_ids:
+                    seen_tx_ids.add(tr.transfer_id)
+                    session.add(
+                        Transaction(
+                            tx_id=tr.transfer_id,
+                            step_hour=step_idx,
+                            tx_type="CASH_OUT" if is_drain else "TRANSFER",
+                            amount_cents=tr.amount_minor,
+                            amount_eur=round(tr.amount_minor / 100.0, 2),
+                            sender_account_id=tr.source_account_id,
+                            receiver_account_id=tr.destination_account_id,
+                            sender_old_balance_cents=tr.amount_minor + view.balance_cents,
+                            sender_new_balance_cents=view.balance_cents,
+                            receiver_old_balance_cents=0,
+                            receiver_new_balance_cents=tr.amount_minor,
+                            sender_old_balance=round((tr.amount_minor + view.balance_cents) / 100.0, 2),
+                            sender_new_balance=round(view.balance_cents / 100.0, 2),
+                            receiver_old_balance=0.0,
+                            receiver_new_balance=round(tr.amount_minor / 100.0, 2),
+                            counterparty_country="CY" if is_drain else "EU",
+                            memo=tr.reference or f"payments-lab transfer ({policy.normalized_status})",
+                            is_flagged_aml=flagged,
+                            typology="PAYMENTS_LAB_TRANSFER",
+                            created_at=datetime.now(UTC),
+                        )
+                    )
+                elif existing_tx is not None and existing_tx.typology == UNSETTLED_PAYMENT_TYPOLOGY:
+                    existing_tx.typology = "PAYMENTS_LAB_TRANSFER"
+                    existing_tx.tx_type = "CASH_OUT" if is_drain else "TRANSFER"
+                    existing_tx.amount_cents = tr.amount_minor
+                    existing_tx.amount_eur = round(tr.amount_minor / 100.0, 2)
+                    existing_tx.memo = (
+                        tr.reference or f"payments-lab transfer ({policy.normalized_status})"
+                    )
+                    existing_tx.is_flagged_aml = flagged
+
+                _upsert_payment_alert(
+                    session,
+                    payment_id=tr.transfer_id,
+                    account_id=tr.source_account_id,
+                    amount_cents=tr.amount_minor,
+                    policy=policy,
+                    decline_reason=tr.decline_reason,
+                    flagged_settled=False,
+                    seen_alert_ids=seen_alert_ids,
                 )
         else:
             for step_idx, entry in enumerate(reversed(view.postings), start=100):
-                tx_id = entry.transfer_id or entry.journal_entry_id
-                if session.get(Transaction, tx_id) is not None:
+                if entry.kind.strip().upper() == "REVERSAL":
                     continue
+                tx_id = entry.transfer_id or entry.journal_entry_id
+                if tx_id in seen_tx_ids or session.get(Transaction, tx_id) is not None:
+                    continue
+                seen_tx_ids.add(tx_id)
                 abs_cents = abs(entry.amount_minor)
                 is_credit = entry.amount_minor > 0
                 sender_id = "SYSTEM-FUNDING" if is_credit else view.account_id
@@ -298,6 +492,10 @@ def sync_account_view_into_finvigil(
         seen_je_ids: set[str] = set()
         seen_posting_ids: set[str] = set()
         for entry in view.postings:
+            tx_ref = entry.transfer_id or entry.journal_entry_id
+            if tx_ref in excluded_transfer_ids or entry.kind.strip().upper() == "REVERSAL":
+                running_cents -= entry.amount_minor
+                continue
             direction = "CREDIT" if entry.amount_minor > 0 else "DEBIT"
             abs_cents = abs(entry.amount_minor)
             posting_id = build_statement_posting_id(
@@ -320,7 +518,6 @@ def sync_account_view_into_finvigil(
                 continue
 
             seen_posting_ids.add(posting_id)
-            tx_ref = entry.transfer_id or entry.journal_entry_id
             if (
                 entry.journal_entry_id not in seen_je_ids
                 and session.get(JournalEntry, entry.journal_entry_id) is None
@@ -405,11 +602,13 @@ def sync_from_java_ledger_postgres(
 
     with session_scope(target_db_url, readonly=False) as session:
         running_balances: dict[str, int] = {}
+        seen_alert_ids: set[str] = set()
         for row in accounts_rows:
             acct_id = str(row["id"])
             bal_cents = int(row["balance_minor"])
             running_balances[acct_id] = 0
-            if session.get(Account, acct_id) is None:
+            existing_acct = session.get(Account, acct_id)
+            if existing_acct is None:
                 session.add(
                     Account(
                         account_id=acct_id,
@@ -425,97 +624,154 @@ def sync_from_java_ledger_postgres(
                     )
                 )
                 synced_accounts += 1
+            else:
+                existing_acct.status = str(row["status"])
+                existing_acct.balance_cents = bal_cents
+                existing_acct.balance_eur = round(bal_cents / 100.0, 2)
 
+        settled_payment_by_je_id: dict[str, str] = {}
+        unsettled_je_ids: set[str] = set()
+        seen_tx_ids: set[str] = set()
         for idx, pay in enumerate(payments_rows, start=200):
             tx_id = str(pay["id"])
-            if session.get(Transaction, tx_id) is not None:
-                continue
             amt_cents = int(pay["amount_minor"])
-            status_str = str(pay["status"])
-            flagged = status_str in ("REVIEW_REQUIRED", "DECLINED") or amt_cents >= 900_000
-            session.add(
-                Transaction(
-                    tx_id=tx_id,
-                    step_hour=idx,
-                    tx_type="TRANSFER",
+            policy = classify_java_payment_status(str(pay["status"]))
+            je_id_val = str(pay["journal_entry_id"]) if pay["journal_entry_id"] is not None else None
+            decline_reason = str(pay["decline_reason"]) if pay["decline_reason"] is not None else None
+
+            if not policy.is_settled:
+                if je_id_val:
+                    unsettled_je_ids.add(je_id_val)
+                _mark_legacy_unsettled_transaction(session, tx_id)
+                _upsert_payment_alert(
+                    session,
+                    payment_id=tx_id,
+                    account_id=str(pay["source_account_id"]),
                     amount_cents=amt_cents,
-                    amount_eur=round(amt_cents / 100.0, 2),
-                    sender_account_id=str(pay["source_account_id"]),
-                    receiver_account_id=str(pay["dest_account_id"]),
-                    sender_old_balance_cents=amt_cents,
-                    sender_new_balance_cents=0,
-                    receiver_old_balance_cents=0,
-                    receiver_new_balance_cents=amt_cents,
-                    sender_old_balance=round(amt_cents / 100.0, 2),
-                    sender_new_balance=0.0,
-                    receiver_old_balance=0.0,
-                    receiver_new_balance=round(amt_cents / 100.0, 2),
-                    memo=str(pay["reference"] or f"payments-lab transfer ({status_str})"),
-                    is_flagged_aml=flagged,
-                    typology="PAYMENTS_LAB_LIVE",
-                    created_at=datetime.now(UTC),
+                    policy=policy,
+                    decline_reason=decline_reason,
+                    flagged_settled=False,
+                    seen_alert_ids=seen_alert_ids,
                 )
-            )
-            if flagged:
-                alert_id = f"ALT-PL-{tx_id[:8]}"
-                if session.get(AmlAlert, alert_id) is None:
-                    session.add(
-                        AmlAlert(
-                            alert_id=alert_id,
-                            account_id=str(pay["source_account_id"]),
-                            trigger_rule=f"PAYMENTS_LAB_{status_str}",
-                            severity="HIGH",
-                            alert_summary=(
-                                f"Java payments-lab transfer {tx_id} of €{amt_cents / 100.0:,.2f} "
-                                f"marked {status_str} (reason={pay['decline_reason']})."
-                            ),
-                            created_at=datetime.now(UTC),
-                        )
+                continue
+
+            if je_id_val:
+                settled_payment_by_je_id[je_id_val] = tx_id
+            flagged_settled = amt_cents >= 900_000
+            existing_tx = session.get(Transaction, tx_id)
+            if existing_tx is None and tx_id not in seen_tx_ids:
+                seen_tx_ids.add(tx_id)
+                session.add(
+                    Transaction(
+                        tx_id=tx_id,
+                        step_hour=idx,
+                        tx_type="TRANSFER",
+                        amount_cents=amt_cents,
+                        amount_eur=round(amt_cents / 100.0, 2),
+                        sender_account_id=str(pay["source_account_id"]),
+                        receiver_account_id=str(pay["dest_account_id"]),
+                        sender_old_balance_cents=amt_cents,
+                        sender_new_balance_cents=0,
+                        receiver_old_balance_cents=0,
+                        receiver_new_balance_cents=amt_cents,
+                        sender_old_balance=round(amt_cents / 100.0, 2),
+                        sender_new_balance=0.0,
+                        receiver_old_balance=0.0,
+                        receiver_new_balance=round(amt_cents / 100.0, 2),
+                        memo=str(pay["reference"] or f"payments-lab transfer ({policy.normalized_status})"),
+                        is_flagged_aml=flagged_settled,
+                        typology="PAYMENTS_LAB_LIVE",
+                        created_at=datetime.now(UTC),
                     )
-            synced_payments += 1
+                )
+                synced_payments += 1
+            elif existing_tx is not None and existing_tx.typology == UNSETTLED_PAYMENT_TYPOLOGY:
+                existing_tx.typology = "PAYMENTS_LAB_LIVE"
+                existing_tx.amount_cents = amt_cents
+                existing_tx.amount_eur = round(amt_cents / 100.0, 2)
+                existing_tx.memo = str(
+                    pay["reference"] or f"payments-lab transfer ({policy.normalized_status})"
+                )
+                existing_tx.is_flagged_aml = flagged_settled
+                synced_payments += 1
+
+            _upsert_payment_alert(
+                session,
+                payment_id=tx_id,
+                account_id=str(pay["source_account_id"]),
+                amount_cents=amt_cents,
+                policy=policy,
+                decline_reason=decline_reason,
+                flagged_settled=flagged_settled,
+                seen_alert_ids=seen_alert_ids,
+            )
+
+        # Pair debit and credit legs per journal entry so funding entries do not self-transfer.
+        je_legs: dict[str, dict[str, str]] = {}
+        for p_row in postings_rows:
+            je_key = str(p_row["journal_entry_id"])
+            legs = je_legs.setdefault(je_key, {})
+            if int(p_row["amount_minor"]) < 0:
+                legs["debit"] = str(p_row["account_id"])
+            elif int(p_row["amount_minor"]) > 0:
+                legs["credit"] = str(p_row["account_id"])
 
         seen_je_ids: set[str] = set()
         for p_row in postings_rows:
+            acct_id = str(p_row["account_id"])
+            je_id = str(p_row["journal_entry_id"])
+            entry_kind = str(p_row["entry_kind"]).strip().upper()
+            signed_cents = int(p_row["amount_minor"])
+            running_balances[acct_id] = running_balances.get(acct_id, 0) + signed_cents
+
+            # Skip postings belonging to reversed/unsettled payments or reversal entries
+            # so reversed money is never counted twice in settled transactions.
+            if je_id in unsettled_je_ids or entry_kind == "REVERSAL":
+                continue
+
             posting_id = f"PG-POST-{p_row['id']}"
             if session.get(Posting, posting_id) is not None:
                 continue
-            acct_id = str(p_row["account_id"])
-            je_id = str(p_row["journal_entry_id"])
-            signed_cents = int(p_row["amount_minor"])
-            running_balances[acct_id] = running_balances.get(acct_id, 0) + signed_cents
+
             abs_cents = abs(signed_cents)
             run_cents = running_balances[acct_id]
             if je_id not in seen_je_ids and session.get(JournalEntry, je_id) is None:
                 seen_je_ids.add(je_id)
-                # Ensure a synthetic transaction row exists if this was a FUNDING entry
-                if session.get(Transaction, je_id) is None:
-                    session.add(
-                        Transaction(
-                            tx_id=je_id,
-                            step_hour=150,
-                            tx_type="TRANSFER",
-                            amount_cents=abs_cents,
-                            amount_eur=round(abs_cents / 100.0, 2),
-                            sender_account_id=acct_id,
-                            receiver_account_id=acct_id,
-                            sender_old_balance_cents=0,
-                            sender_new_balance_cents=run_cents,
-                            receiver_old_balance_cents=0,
-                            receiver_new_balance_cents=run_cents,
-                            sender_old_balance=0.0,
-                            sender_new_balance=round(run_cents / 100.0, 2),
-                            receiver_old_balance=0.0,
-                            receiver_new_balance=round(run_cents / 100.0, 2),
-                            memo=f"payments-lab journal {p_row['entry_kind']}",
-                            is_flagged_aml=False,
-                            typology="PAYMENTS_LAB_JOURNAL",
-                            created_at=datetime.now(UTC),
+                linked_tx_id = settled_payment_by_je_id.get(je_id)
+                if linked_tx_id is None:
+                    linked_tx_id = je_id
+                    if linked_tx_id not in seen_tx_ids and session.get(Transaction, linked_tx_id) is None:
+                        seen_tx_ids.add(linked_tx_id)
+                        legs = je_legs.get(je_id, {})
+                        sender_id = legs.get("debit", acct_id)
+                        receiver_id = legs.get("credit", acct_id)
+                        session.add(
+                            Transaction(
+                                tx_id=linked_tx_id,
+                                step_hour=150,
+                                tx_type="CASH_IN" if entry_kind == "FUNDING" else "TRANSFER",
+                                amount_cents=abs_cents,
+                                amount_eur=round(abs_cents / 100.0, 2),
+                                sender_account_id=sender_id,
+                                receiver_account_id=receiver_id,
+                                sender_old_balance_cents=abs_cents,
+                                sender_new_balance_cents=0,
+                                receiver_old_balance_cents=0,
+                                receiver_new_balance_cents=abs_cents,
+                                sender_old_balance=round(abs_cents / 100.0, 2),
+                                sender_new_balance=0.0,
+                                receiver_old_balance=0.0,
+                                receiver_new_balance=round(abs_cents / 100.0, 2),
+                                memo=f"payments-lab journal {p_row['entry_kind']}",
+                                is_flagged_aml=False,
+                                typology="PAYMENTS_LAB_JOURNAL",
+                                created_at=datetime.now(UTC),
+                            )
                         )
-                    )
                 session.add(
                     JournalEntry(
                         entry_id=je_id,
-                        tx_id=je_id,
+                        tx_id=linked_tx_id,
                         description=f"payments-lab {p_row['entry_kind']}",
                         is_balanced=True,
                     )
