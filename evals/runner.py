@@ -130,6 +130,7 @@ def run_eval_suite(
     for item in eval_cases:
         state = run_investigation(
             item["query"],
+            allow_rerun=True,
             account_id=item["account_id"],
             case_id=f"EVAL-{item['account_id']}",
             db_url=db_url,

@@ -142,6 +142,7 @@ class IdempotencyRecord(Base):
     target_account_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     case_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     actor: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_fingerprint: Mapped[str | None] = mapped_column(String(64))
     response_payload_json: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 

@@ -52,6 +52,7 @@ class InvestigationState(TypedDict, total=False):
 
     case_id: str
     account_id: str
+    requested_by: str | None
     analyst_query: str
     as_of_step: int | None
     db_url: str | None

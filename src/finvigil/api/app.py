@@ -13,15 +13,18 @@ from pydantic import BaseModel, Field
 
 from finvigil import __version__
 from finvigil.agents.graph import (
+    CaseAlreadyExistsError,
     CaseHashMismatchError,
+    FourEyesError,
     FreezeDisabledError,
     get_checkpointed_state,
     resume_investigation_after_approval,
     run_investigation,
 )
-from finvigil.auth import verify_compliance_officer_token
+from finvigil.auth import verify_analyst_token, verify_compliance_officer_token
 from finvigil.config import settings
 from finvigil.ledger_client import sync_from_java_ledger_postgres
+from finvigil.tools.ledger_actions import IdempotencyKeyReuseError, InvalidCaseStateError
 
 app = FastAPI(
     title="FinVigil API",
@@ -89,11 +92,14 @@ def metrics() -> PlainTextResponse:
 
 
 @app.post("/v1/investigations")
-def create_investigation(req: InvestigationRequest) -> dict[str, Any]:
+def create_investigation(
+    req: InvestigationRequest, requester: str = Depends(verify_analyst_token)
+) -> dict[str, Any]:
     """Run a read-only investigation and return the cited CaseFile, SHA-256, and budget telemetry."""
     try:
         state = run_investigation(
             req.query,
+            requested_by=requester,
             account_id=req.account_id,
             case_id=req.case_id,
             as_of_step=req.as_of_step,
@@ -101,6 +107,8 @@ def create_investigation(req: InvestigationRequest) -> dict[str, Any]:
             max_tokens=req.max_tokens,
             max_cost_eur=req.max_cost_eur,
         )
+    except CaseAlreadyExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -115,11 +123,14 @@ def create_investigation(req: InvestigationRequest) -> dict[str, Any]:
 
 
 @app.post("/v1/investigations/stream")
-def stream_investigation(req: InvestigationRequest) -> StreamingResponse:
+def stream_investigation(
+    req: InvestigationRequest, requester: str = Depends(verify_analyst_token)
+) -> StreamingResponse:
     """Stream each agent step and the final CaseFile via Server-Sent Events (SSE)."""
     try:
         state = run_investigation(
             req.query,
+            requested_by=requester,
             account_id=req.account_id,
             case_id=req.case_id,
             as_of_step=req.as_of_step,
@@ -127,6 +138,8 @@ def stream_investigation(req: InvestigationRequest) -> StreamingResponse:
             max_tokens=req.max_tokens,
             max_cost_eur=req.max_cost_eur,
         )
+    except CaseAlreadyExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -146,10 +159,14 @@ def stream_investigation(req: InvestigationRequest) -> StreamingResponse:
 
 
 @app.get("/v1/investigations/{case_id}")
-def get_investigation(case_id: str) -> dict[str, Any]:
+def get_investigation(
+    case_id: str, requester: str = Depends(verify_analyst_token)
+) -> dict[str, Any]:
     """Load a checkpointed investigation by case_id from the SQLite LangGraph checkpointer."""
     state = get_checkpointed_state(case_id)
-    if state is None:
+    if state is None or (
+        requester.startswith("analyst:") and state.get("requested_by") != requester
+    ):
         raise HTTPException(status_code=404, detail=f"Case '{case_id}' not found.")
     return dict(state)
 
@@ -173,11 +190,13 @@ def approve_or_reject_investigation(
             notes=req.notes,
             idempotency_key=effective_idem_key,
         )
-    except FreezeDisabledError as exc:
+    except (FourEyesError, FreezeDisabledError) as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except CaseHashMismatchError as exc:
+    except IdempotencyKeyReuseError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (CaseHashMismatchError, InvalidCaseStateError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -59,6 +59,13 @@ The graph pauses before `human_approval`. `POST /v1/investigations/{case_id}/app
 | `POST /v1/investigations/{case_id}/approve` | Bearer-authenticated `APPROVE` or `REJECT` bound to `case_file_sha256` |
 | `POST /v1/ledger/sync-java` | Bearer-authenticated read-only import from the Java ledger database |
 
+All investigation routes require a Bearer token. In `FINVIGIL_AUTH_TOKENS_JSON`, map each token to `analyst:name` or `officer:name`. Unprefixed names retain officer access. Analysts can create, stream and read their own cases. Officers can also read other and legacy cases, decide on freezes and sync the ledger.
+Omit `case_id` for a generated ID. Reusing an ID returns 409, including before streaming. Only trusted Python callers such as the eval runner can set `allow_rerun=True`.
+`/health` and `/metrics` stay public. Restrict access at the network boundary.
+
+Only a pending freeze recommendation accepts a decision. A rejection records the reviewer and notes in the ledger audit log. Reuse an approval key only for the same case, account, action and digest. A different request with the same key returns 422. Set `FINVIGIL_REQUIRE_FOUR_EYES=true` to require a known requester different from the approving officer (off by default).
+For an existing ledger, run `infra/add-request-fingerprint.sql` once before upgrading. New ledgers get the column automatically. Old keys without a fingerprint cannot authorize new writes.
+
 ## Quick start
 
 ```bash
@@ -70,7 +77,9 @@ python -m data.seed_ledger            # seed the synthetic ledger into finvigil.
 python -m ml.train                    # retrain XGBoost; overwrites ml/artifacts/
 
 uvicorn finvigil.api.app:app --port 8000
+# Set FINVIGIL_TOKEN to a configured token in the client shell.
 curl -s -X POST localhost:8000/v1/investigations \
+  -H "Authorization: Bearer $FINVIGIL_TOKEN" \
   -H 'Content-Type: application/json' -d '{"account_id": "4471"}'
 ```
 
@@ -85,14 +94,14 @@ python -m evals.runner    # 60-case eval gate; exits non-zero below a 90% pass r
 
 In the [last CI run on `main`](https://github.com/gunnarwrld/finvigil/actions/runs/51372840684) (23 December 2026), all 37 tests passed and the eval suite passed 56 of 60 cases (93.3%), with precision and recall both at 92.3%. The suite has 10 curated golden cases, 20 held-out `LAYERING_MULE` fraud accounts and 30 held-out benign accounts. `test_60_case_holdout_eval_suite_passes_ci_gate` requires a pass rate of at least 90%, precision of at least 90%, recall of at least 85% and an average cost of at most €0.15. The runner writes its results to `evals/latest_results.json`, which is not committed. See [docs/evaluation.md](docs/evaluation.md).
 
-GitHub Actions runs on pushes and pull requests to `main` or `master`. It installs `.[dev,prod]`, runs `ruff check` and strict `mypy`, then seeds, trains, runs `pytest -v` and the eval runner.
+GitHub Actions runs on pushes and pull requests to `main` or `master`. It installs `.[dev,prod]`, runs Gitleaks, pip-audit, Bandit, `ruff check` and strict `mypy`, then seeds, trains, runs `pytest -v` and the eval runner.
 
 ## Limits
 
 - The ledger is synthetic and seeded. No real bank data is included.
 - The default LLM provider is a local Ollama server. If a call fails, FinVigil silently uses deterministic fallback text and marks the model as `-fallback`. The eval run in CI does not set the offline mode, so it uses this fallback.
 - The budgets are not hard caps. The ledger analyst, risk scorer and case writer always run, so a very low limit can be exceeded.
-- `case_file_sha256` covers the case ID, account, score, model version, cited transactions and recommended action. It does not cover the summary text, key findings or policy citations.
+- `case_file_sha256` covers every CaseFile field except the digest itself, including claims and citation order. Version 1 hashes sorted-key UTF-8 JSON. Approval and rejection recompute it from the checkpoint. For pending cases with older hashes, start a new investigation and review the new file before deciding.
 - Token counts in offline mode are a regex estimate. Costs are computed from configured per-1k-token prices, not from provider bills.
 - The SQL read-only transaction and the 2000 ms statement timeout apply only on PostgreSQL. SQLite connections are read-only (`PRAGMA query_only`), but they have no statement timeout.
 - Checkpoints are stored as a tagged JSON envelope of plain data (strings, bytes, tuples, lists and dicts). Inner channel values stay as LangGraph serde tuples. Loading never unpickles a row. A legacy pickle row, a truncated payload, a hostile payload, a dict with a list key, very deep nesting, or a text column is skipped with a warning for that thread only, and other threads still load. SQLite WAL mode is enabled on every checkpoint connection.
