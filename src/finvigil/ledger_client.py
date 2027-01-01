@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 from pydantic import BaseModel, Field
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, select, text
 
 from finvigil.config import settings
 from finvigil.db.models import Account, AmlAlert, JournalEntry, Posting, Transaction
@@ -129,6 +130,24 @@ class JavaLedgerReadOnlyClient:
             resp = client.get(f"{self.base_url}/v1/transfers/{transfer_id}")
             resp.raise_for_status()
             return JavaLedgerTransferView.model_validate(resp.json())
+
+
+def build_statement_posting_id(
+    account_id: str,
+    journal_entry_id: str,
+    direction: str,
+    amount_cents: int,
+) -> str:
+    """Derive a stable, position-independent posting ID within Posting.posting_id (64 chars).
+
+    Java payments-lab's GET /v1/accounts/{accountId}/entries item payload carries
+    journalEntryId, kind, transferId, amountMinor, currency, and createdAt without a
+    separate postingId. Assuming a single journal entry does not hold two identical-direction,
+    identical-amount postings for the same account, (account_id, journal_entry_id, direction,
+    amount_cents) uniquely identifies each statement posting.
+    """
+    payload = f"{account_id}\x1f{journal_entry_id}\x1f{direction}\x1f{amount_cents}".encode()
+    return f"PL-POST-{hashlib.sha256(payload).hexdigest()[:32]}"
 
 
 def sync_account_view_into_finvigil(
@@ -267,12 +286,40 @@ def sync_account_view_into_finvigil(
                 )
 
         # Reconstruct running balance from newest-first statement entries
+        existing_postings = list(
+            session.scalars(select(Posting).where(Posting.account_id == view.account_id)).all()
+        )
+        existing_by_id: dict[str, Posting] = {p.posting_id: p for p in existing_postings}
+        existing_by_source: dict[tuple[str, str, int], Posting] = {
+            (p.entry_id, p.direction, int(p.amount_cents)): p for p in existing_postings
+        }
+
         running_cents = view.balance_cents
         seen_je_ids: set[str] = set()
-        for idx, entry in enumerate(view.postings):
-            posting_id = f"PL-POST-{view.account_id[:8]}-{idx + 1:03d}"
-            if session.get(Posting, posting_id) is not None:
+        seen_posting_ids: set[str] = set()
+        for entry in view.postings:
+            direction = "CREDIT" if entry.amount_minor > 0 else "DEBIT"
+            abs_cents = abs(entry.amount_minor)
+            posting_id = build_statement_posting_id(
+                view.account_id,
+                entry.journal_entry_id,
+                direction,
+                abs_cents,
+            )
+            source_key = (entry.journal_entry_id, direction, abs_cents)
+            existing_posting = existing_by_id.get(posting_id) or existing_by_source.get(source_key)
+
+            if existing_posting is not None or posting_id in seen_posting_ids:
+                if (
+                    existing_posting is not None
+                    and existing_posting.running_balance_cents != running_cents
+                ):
+                    existing_posting.running_balance_cents = running_cents
+                    existing_posting.running_balance_eur = round(running_cents / 100.0, 2)
+                running_cents -= entry.amount_minor
                 continue
+
+            seen_posting_ids.add(posting_id)
             tx_ref = entry.transfer_id or entry.journal_entry_id
             if (
                 entry.journal_entry_id not in seen_je_ids
@@ -287,20 +334,19 @@ def sync_account_view_into_finvigil(
                         is_balanced=True,
                     )
                 )
-            direction = "CREDIT" if entry.amount_minor > 0 else "DEBIT"
-            abs_cents = abs(entry.amount_minor)
-            session.add(
-                Posting(
-                    posting_id=posting_id,
-                    entry_id=entry.journal_entry_id,
-                    account_id=view.account_id,
-                    direction=direction,
-                    amount_cents=abs_cents,
-                    amount_eur=round(abs_cents / 100.0, 2),
-                    running_balance_cents=running_cents,
-                    running_balance_eur=round(running_cents / 100.0, 2),
-                )
+            new_posting = Posting(
+                posting_id=posting_id,
+                entry_id=entry.journal_entry_id,
+                account_id=view.account_id,
+                direction=direction,
+                amount_cents=abs_cents,
+                amount_eur=round(abs_cents / 100.0, 2),
+                running_balance_cents=running_cents,
+                running_balance_eur=round(running_cents / 100.0, 2),
             )
+            session.add(new_posting)
+            existing_by_id[posting_id] = new_posting
+            existing_by_source[source_key] = new_posting
             running_cents -= entry.amount_minor
 
     return view.account_id
