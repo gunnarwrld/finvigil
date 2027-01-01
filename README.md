@@ -74,7 +74,8 @@ python3.12 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev,prod]"          # LangGraph is in the prod extra
 export FINVIGIL_LLM_PROVIDER=offline  # deterministic, no LLM server needed
 
-python -m data.seed_ledger            # seed the synthetic ledger into finvigil.db
+python -m data.seed_ledger            # seed an empty local/test ledger into finvigil.db
+python -m data.seed_ledger --reset    # wipe existing local/test records and reseed
 python -m ml.train                    # retrain XGBoost; overwrites ml/artifacts/
 
 uvicorn finvigil.api.app:app --port 8000
@@ -83,6 +84,8 @@ curl -s -X POST localhost:8000/v1/investigations \
   -H "Authorization: Bearer $FINVIGIL_TOKEN" \
   -H 'Content-Type: application/json' -d '{"account_id": "4471"}'
 ```
+
+`python -m data.seed_ledger` refuses to run outside `local` or `test` environments (including `staging`, `production`, and unknown values), even when `--reset` is passed. Against a database that already has rows in any ledger, alert, policy, audit, or idempotency table, ordinary seeding exits with an error and leaves all records untouched. Passing `--reset` in `local` or `test` deletes all existing accounts, transactions, journal entries, postings, AML alerts, policy chunks, audit logs, and idempotency records before loading the synthetic dataset.
 
 To use a real model, see [docs/llm-providers.md](docs/llm-providers.md).
 
