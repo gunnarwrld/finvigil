@@ -17,6 +17,9 @@ from finvigil.db.models import Account
 from finvigil.db.session import session_scope
 from finvigil.tools import risk_model
 
+# A fixed copy: CI trains ml/artifacts again, and scores then differ slightly between systems.
+FIXED_MODEL = Path(__file__).parent / "fixtures" / "explained_model.json"
+
 
 def test_all_seeded_scores_reconstruct(seeded_environment: str) -> None:
     with session_scope(seeded_environment, readonly=True) as session:
@@ -39,7 +42,7 @@ def test_all_seeded_scores_reconstruct(seeded_environment: str) -> None:
 )
 def test_probe(values: list[float], score: float, signs: str, leader: str) -> None:
     clf = XGBClassifier()
-    clf.load_model(str(Path("ml/artifacts/xgboost_fraud_v1.json")))
+    clf.load_model(str(FIXED_MODEL))
     result = risk_model.explain_feature_vector(clf, dict(zip(FEATURE_NAMES, values, strict=True)))
     assert round(result.probability, 4) == score
     assert (
