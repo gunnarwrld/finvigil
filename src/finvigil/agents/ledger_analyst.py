@@ -122,6 +122,12 @@ _TX_PAGE_QUERIES: dict[tuple[bool, bool], str] = {
 }
 
 
+# The import of the Java ledger stores today's balance on its rows, not the balance at their step.
+_TX_IMPORTED_SQL = (
+    "SELECT tx_id FROM transactions WHERE tx_id = :tx_id AND typology LIKE 'PAYMENTS_LAB%'"
+)
+
+
 def _build_tx_page_query(*, has_cutoff: bool, has_cursor: bool) -> str:
     """Return a static parameterized keyset-paged SQL query ordered by (step_hour, tx_id)."""
     return _TX_PAGE_QUERIES[(has_cutoff, has_cursor)]
@@ -237,7 +243,16 @@ def ledger_analyst_node(state: InvestigationState) -> dict[str, Any]:
                 f"Historical cutoff step {cutoff_step}: current account status, "
                 "flagged_reason, and alerts without a recorded step are not available for this date."
             )
+            imported = False
             if last_tx_row is not None:
+                imported_res = execute_guarded_sql(
+                    _TX_IMPORTED_SQL, db_url=db_url, params={"tx_id": last_tx_row["tx_id"]}
+                )
+                executed_queries.append(
+                    {"sql": imported_res["safe_sql"], "params": dict(imported_res["params"])}
+                )
+                imported = bool(imported_res["rows"])
+            if last_tx_row is not None and not imported:
                 hist_balance_cents = (
                     int(last_tx_row["sender_new_balance_cents"])
                     if last_tx_row["sender_account_id"] == account_id
@@ -248,9 +263,14 @@ def ledger_analyst_node(state: InvestigationState) -> dict[str, Any]:
             else:
                 account_row["balance_cents"] = None
                 account_row["balance_eur"] = None
+                reason = (
+                    "the import of the Java ledger only stores the current balance."
+                    if imported
+                    else f"no eligible transactions occurred on or before step {cutoff_step}."
+                )
                 historical_notes.append(
                     f"Historical cutoff step {cutoff_step}: account balance is not available "
-                    f"for this date because no eligible transactions occurred on or before step {cutoff_step}."
+                    f"for this date because {reason}"
                 )
 
         fields = {

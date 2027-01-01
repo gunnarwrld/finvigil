@@ -295,6 +295,32 @@ def build_statement_posting_id(
     return f"PL-POST-{hashlib.sha256(payload).hexdigest()[:32]}"
 
 
+def _pair_statement_reversals(postings: list[JavaLedgerEntryItem]) -> dict[str, str]:
+    """Map each REVERSAL journal entry of a newest-first statement to the TRANSFER entry it undoes.
+
+    The transfer id decides when both entries carry it. An older Java ledger does not return it:
+    then the nearest earlier TRANSFER of exactly the opposite amount is taken, which gives the same
+    totals even if several transfers have that amount. A reversal whose transfer is not in the
+    statement stays out of the result.
+    """
+    pairs: dict[str, str] = {}
+    open_transfers: list[JavaLedgerEntryItem] = []
+    for entry in reversed(postings):
+        kind = entry.kind.strip().upper()
+        if kind == "TRANSFER":
+            open_transfers.append(entry)
+        elif kind == "REVERSAL":
+            for candidate in reversed(open_transfers):
+                if candidate.amount_minor != -entry.amount_minor:
+                    continue
+                if entry.transfer_id and candidate.transfer_id not in (None, "", entry.transfer_id):
+                    continue
+                pairs[entry.journal_entry_id] = candidate.journal_entry_id
+                open_transfers.remove(candidate)
+                break
+    return pairs
+
+
 def sync_account_view_into_finvigil(
     view: ExternalLedgerAccountView,
     *,
@@ -367,6 +393,10 @@ def sync_account_view_into_finvigil(
         # Map transfers if provided, otherwise synthesize from statement entries
         seen_tx_ids: set[str] = set()
         excluded_transfer_ids: set[str] = set()
+        # Only a statement without transfer records needs its reversals matched by entry.
+        reversal_pairs = {} if transfers else _pair_statement_reversals(view.postings)
+        undone_entry_ids = set(reversal_pairs.values())
+        entry_tx_ids = {e.journal_entry_id: e.transfer_id or e.journal_entry_id for e in view.postings}
         if transfers:
             for step_idx, tr in enumerate(transfers, start=100):
                 for cp_id in (tr.source_account_id, tr.destination_account_id):
@@ -443,12 +473,27 @@ def sync_account_view_into_finvigil(
         else:
             for step_idx, entry in enumerate(reversed(view.postings), start=100):
                 if entry.kind.strip().upper() == "REVERSAL":
+                    # An earlier version stored the reversal as money from outside.
+                    _mark_legacy_unsettled_transaction(session, entry.journal_entry_id)
                     continue
                 tx_id = entry.transfer_id or entry.journal_entry_id
+                abs_cents = abs(entry.amount_minor)
+                undone = entry.journal_entry_id in undone_entry_ids
+                if undone:
+                    _mark_legacy_unsettled_transaction(session, tx_id)
+                    _upsert_payment_alert(
+                        session,
+                        payment_id=tx_id,
+                        account_id=view.account_id,
+                        amount_cents=abs_cents,
+                        policy=classify_java_payment_status("REVERSED"),
+                        decline_reason=None,
+                        flagged_settled=False,
+                        seen_alert_ids=seen_alert_ids,
+                    )
                 if tx_id in seen_tx_ids or session.get(Transaction, tx_id) is not None:
                     continue
                 seen_tx_ids.add(tx_id)
-                abs_cents = abs(entry.amount_minor)
                 is_credit = entry.amount_minor > 0
                 sender_id = "SYSTEM-FUNDING" if is_credit else view.account_id
                 receiver_id = view.account_id if is_credit else "EXTERNAL-COUNTERPARTY"
@@ -473,8 +518,8 @@ def sync_account_view_into_finvigil(
                         receiver_new_balance=round(abs_cents / 100.0, 2),
                         counterparty_country="CY" if is_drain else "EU",
                         memo=f"payments-lab journal entry {entry.journal_entry_id} ({entry.kind})",
-                        is_flagged_aml=flagged,
-                        typology="PAYMENTS_LAB_JOURNAL",
+                        is_flagged_aml=flagged or undone,
+                        typology=UNSETTLED_PAYMENT_TYPOLOGY if undone else "PAYMENTS_LAB_JOURNAL",
                         created_at=datetime.now(UTC),
                     )
                 )
@@ -492,8 +537,12 @@ def sync_account_view_into_finvigil(
         seen_je_ids: set[str] = set()
         seen_posting_ids: set[str] = set()
         for entry in view.postings:
-            tx_ref = entry.transfer_id or entry.journal_entry_id
-            if tx_ref in excluded_transfer_ids or entry.kind.strip().upper() == "REVERSAL":
+            # A matched reversal is a real movement: its posting hangs on the transfer it undoes.
+            undone_entry_id = reversal_pairs.get(entry.journal_entry_id)
+            tx_ref = entry_tx_ids[undone_entry_id or entry.journal_entry_id]
+            if tx_ref in excluded_transfer_ids or (
+                entry.kind.strip().upper() == "REVERSAL" and undone_entry_id is None
+            ):
                 running_cents -= entry.amount_minor
                 continue
             direction = "CREDIT" if entry.amount_minor > 0 else "DEBIT"

@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from ml.features import extract_account_features
 from sqlalchemy import create_engine, select, text
 
 from finvigil.agents.graph import run_investigation
-from finvigil.db.models import Account, AmlAlert, Transaction
+from finvigil.db.models import Account, AmlAlert, Posting, Transaction
 from finvigil.db.session import init_db, session_scope
 from finvigil.ledger_client import (
+    UNSETTLED_PAYMENT_TYPOLOGY,
     ExternalLedgerAccountView,
+    JavaLedgerEntryItem,
     JavaLedgerTransferView,
     sync_account_view_into_finvigil,
     sync_from_java_ledger_postgres,
@@ -466,6 +469,119 @@ def test_legacy_stored_declined_row_is_excluded_from_totals_without_deleting_evi
     )
     findings = state["ledger_findings"]
     assert findings is not None
+    assert findings is not None
     assert findings["tx_ids"] == ["tr-leg-posted"]
     assert findings["outbound_total_eur"] == 1000.0
     assert any("DECLINED" in a["alert_summary"] and "8,500.00" in a["alert_summary"] for a in findings["alerts"])
+
+
+def _statement_entry(entry_id: str, kind: str, amount: int, transfer_id: str | None) -> JavaLedgerEntryItem:
+    return JavaLedgerEntryItem(
+        journalEntryId=entry_id,
+        kind=kind,
+        transferId=transfer_id,
+        amountMinor=amount,
+        currency="EUR",
+        createdAt="2026-11-11T17:00:00Z",
+    )
+
+
+@pytest.mark.parametrize("with_transfer_ids", [True, False])
+def test_statement_import_takes_a_reversed_transfer_out_of_the_totals(
+    tmp_path: Path, with_transfer_ids: bool
+) -> None:
+    """Money that came back is neither spent nor received, with and without transfer ids."""
+    db_url = f"sqlite:///{tmp_path / 'statement.db'}"
+    init_db(db_url)
+    first, second = ("tx-1", "tx-2") if with_transfer_ids else (None, None)
+    before = [
+        _statement_entry("je-3", "TRANSFER", -40_000, second),
+        _statement_entry("je-2", "TRANSFER", -40_000, first),
+        _statement_entry("je-1", "FUNDING", 100_000, None),
+    ]
+    after = [_statement_entry("je-4", "REVERSAL", 40_000, second), *before]
+    account_id = "acct-reversed"
+
+    def sync(balance: int, entries: list[JavaLedgerEntryItem]) -> None:
+        sync_account_view_into_finvigil(
+            ExternalLedgerAccountView(
+                account_id=account_id,
+                holder_name="Alice",
+                status="ACTIVE",
+                balance_cents=balance,
+                postings=entries,
+            ),
+            target_db_url=db_url,
+        )
+
+    sync(20_000, before)
+    for _ in range(2):  # the second time nothing may change
+        sync(60_000, after)
+        with session_scope(db_url, readonly=True) as session:
+            features = extract_account_features(session, account_id)
+            stored = {
+                p.entry_id: p.running_balance_cents
+                for p in session.scalars(select(Posting).where(Posting.account_id == account_id))
+            }
+            settled = {
+                t.tx_id
+                for t in session.scalars(select(Transaction))
+                if t.typology != UNSETTLED_PAYMENT_TYPOLOGY
+            }
+            alerts = [a.alert_summary for a in session.scalars(select(AmlAlert))]
+        assert set(features.cited_tx_ids) == settled
+        assert stored == {"je-1": 100_000, "je-2": 60_000, "je-3": 20_000, "je-4": 60_000}
+        assert settled == {"je-1", first or "je-2"}
+        assert len(alerts) == 1 and "REVERSED" in alerts[0]
+
+
+def test_statement_import_leaves_a_reversal_without_its_transfer_out(tmp_path: Path) -> None:
+    """A reversal of a transfer that is not in the statement is not income."""
+    db_url = f"sqlite:///{tmp_path / 'lonely.db'}"
+    init_db(db_url)
+    sync_account_view_into_finvigil(
+        ExternalLedgerAccountView(
+            account_id="acct-lonely",
+            holder_name="Alice",
+            status="ACTIVE",
+            balance_cents=90_000,
+            postings=[
+                _statement_entry("je-9", "REVERSAL", 50_000, None),
+                _statement_entry("je-8", "TRANSFER", -10_000, None),
+                _statement_entry("je-7", "FUNDING", 50_000, None),
+            ],
+        ),
+        target_db_url=db_url,
+    )
+    with session_scope(db_url, readonly=True) as session:
+        ids = {t.tx_id for t in session.scalars(select(Transaction))}
+        balances = {p.entry_id: p.running_balance_cents for p in session.scalars(select(Posting))}
+    assert ids == {"je-8", "je-7"}
+    assert balances == {"je-8": 40_000, "je-7": 50_000}
+
+
+def test_historical_view_has_no_balance_for_imported_accounts(tmp_path: Path) -> None:
+    """Imported rows hold today's balance, so an earlier date must not show it."""
+    db_url = f"sqlite:///{tmp_path / 'imported.db'}"
+    init_db(db_url)
+    sync_account_view_into_finvigil(
+        ExternalLedgerAccountView(
+            account_id="acct-imported",
+            holder_name="Alice",
+            status="ACTIVE",
+            balance_cents=70_000,
+            postings=[
+                _statement_entry("je-2", "TRANSFER", -30_000, None),
+                _statement_entry("je-1", "FUNDING", 100_000, None),
+            ],
+        ),
+        target_db_url=db_url,
+    )
+    state = run_investigation(
+        "Investigate", account_id="acct-imported", as_of_step=100, db_url=db_url
+    )
+    findings = state["ledger_findings"]
+    assert findings is not None
+    assert findings["tx_ids"] == ["je-1"]
+    assert findings["account"]["balance_cents"] is None
+    assert any("only stores the current balance" in note for note in findings["historical_notes"])
