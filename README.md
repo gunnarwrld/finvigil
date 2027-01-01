@@ -59,6 +59,10 @@ The graph pauses before `human_approval`. `POST /v1/investigations/{case_id}/app
 | `POST /v1/investigations/{case_id}/approve` | Bearer-authenticated `APPROVE` or `REJECT` bound to `case_file_sha256` |
 | `POST /v1/ledger/sync-java` | Bearer-authenticated read-only import from the Java ledger database |
 
+All investigation routes require a Bearer token. In `FINVIGIL_AUTH_TOKENS_JSON`, map each token to `analyst:name` or `officer:name`. Unprefixed names retain officer access. Analysts can create, stream and read their own cases. Officers can also read other and legacy cases, decide on freezes and sync the ledger.
+Omit `case_id` for a generated ID. Reusing an ID returns 409, including before streaming. Only trusted Python callers such as the eval runner can set `allow_rerun=True`.
+`/health` and `/metrics` stay public. Restrict access at the network boundary.
+
 ## Quick start
 
 ```bash
@@ -70,7 +74,9 @@ python -m data.seed_ledger            # seed the synthetic ledger into finvigil.
 python -m ml.train                    # retrain XGBoost; overwrites ml/artifacts/
 
 uvicorn finvigil.api.app:app --port 8000
+# Set FINVIGIL_TOKEN to a configured token in the client shell.
 curl -s -X POST localhost:8000/v1/investigations \
+  -H "Authorization: Bearer $FINVIGIL_TOKEN" \
   -H 'Content-Type: application/json' -d '{"account_id": "4471"}'
 ```
 

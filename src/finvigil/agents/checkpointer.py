@@ -170,6 +170,19 @@ class SqliteLangGraphSaver(InMemorySaver):
                 """
             )
 
+    def reserve_thread(self, thread_id: str) -> bool:
+        """Claim a new ID across processes before the first graph write."""
+        empty = dumps_checkpoint_blob({})
+        with self._connection() as conn:
+            return (
+                conn.execute(
+                    "INSERT INTO langgraph_thread_state VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(thread_id) DO NOTHING",
+                    (thread_id, empty, empty, empty),
+                ).rowcount
+                == 1
+            )
+
     def _load_thread_blobs(
         self,
         thread_id: str,

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 from evals.runner import run_eval_suite
 from fastapi.testclient import TestClient
 
+from finvigil.agents.graph import get_checkpointed_state, run_investigation
 from finvigil.api.app import app
 from finvigil.config import settings
 
@@ -30,6 +33,7 @@ def test_approve_endpoint_enforces_bearer_auth_and_case_hash_binding(
     """Verify /approve rejects unauthenticated calls, enforces read-only default, and checks SHA-256."""
     resp = client.post(
         "/v1/investigations",
+        headers=VALID_BEARER,
         json={
             "query": "Check account 5590 for unauthorized drain",
             "account_id": "5590",
@@ -75,8 +79,7 @@ def test_approve_endpoint_enforces_bearer_auth_and_case_hash_binding(
     assert approve_1.status_code == 200
     assert approve_1.json()["status"] == "APPROVED_AND_FROZEN"
     assert (
-        approve_1.json()["action_receipt"]["approved_by"]
-        == "officer:anna.lindqvist@nordea.example"
+        approve_1.json()["action_receipt"]["approved_by"] == "officer:anna.lindqvist@nordea.example"
     )
     assert approve_1.json()["action_receipt"]["was_replayed"] is False
 
@@ -91,7 +94,7 @@ def test_approve_endpoint_enforces_bearer_auth_and_case_hash_binding(
 
 
 def test_get_missing_investigation() -> None:
-    response = client.get("/v1/investigations/API-MISSING")
+    response = client.get("/v1/investigations/API-MISSING", headers=VALID_BEARER)
     assert response.status_code == 404
     assert "API-MISSING" in response.json()["detail"]
 
@@ -104,6 +107,7 @@ def test_reject_requires_matching_hash_and_persists_without_freeze(
     url = f"/v1/investigations/{case_id}"
     created = client.post(
         "/v1/investigations",
+        headers=VALID_BEARER,
         json={"query": "Investigate account 7712", "account_id": "7712", "case_id": case_id},
     )
     assert created.status_code == 200
@@ -115,7 +119,7 @@ def test_reject_requires_matching_hash_and_persists_without_freeze(
         json={"decision": "REJECT", "case_file_sha256": "0" * 64},
     )
     assert mismatch.status_code == 409
-    pending = client.get(url)
+    pending = client.get(url, headers=VALID_BEARER)
     assert pending.status_code == 200
     state = pending.json()
     assert state["case_id"] == case_id
@@ -134,7 +138,7 @@ def test_reject_requires_matching_hash_and_persists_without_freeze(
     assert body["human_decision"]["approved"] is False
     assert body["human_decision"]["case_file_sha256"] == digest
     assert body["action_receipt"] is None
-    assert client.get(url).json()["status"] == "REJECTED_BY_HUMAN"
+    assert client.get(url, headers=VALID_BEARER).json()["status"] == "REJECTED_BY_HUMAN"
 
 
 def test_sse_streaming_endpoint() -> None:
@@ -142,6 +146,7 @@ def test_sse_streaming_endpoint() -> None:
     with client.stream(
         "POST",
         "/v1/investigations/stream",
+        headers=VALID_BEARER,
         json={"query": "Review payroll account 2048", "account_id": "2048"},
     ) as response:
         assert response.status_code == 200
@@ -168,3 +173,54 @@ def test_60_case_holdout_eval_suite_passes_ci_gate(
     assert summary["avg_cost_eur_per_investigation"] <= 0.15
     assert "citation_support_rate" in summary
     assert summary["citation_support_rate"] >= settings.citation_support_min_rate
+
+
+def test_case_access_and_duplicates(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        settings,
+        "auth_tokens_json",
+        '{"a":"analyst:one","b":"analyst:two","c":"legacy","d":"officer:four"}',
+    )
+    base = "/v1/investigations"
+    url = base + "/owned"
+    owner, other, legacy, officer = [{"Authorization": f"Bearer {x}"} for x in "abcd"]
+    for headers in ({}, {"Authorization": "Bearer invalid"}):
+        for route in (base, base + "/stream"):
+            assert client.post(route, json={}, headers=headers).status_code == 401
+        assert client.get(url, headers=headers).status_code == 401
+    payload = {"case_id": "owned"}
+    assert client.post(base, json=payload, headers=owner).status_code == 200
+    before = get_checkpointed_state("owned")
+    assert before and before["requested_by"] == "analyst:one"
+    for headers in (owner, officer, legacy):
+        assert client.get(url, headers=headers).status_code == 200
+    assert client.get(url, headers=other).status_code == 404
+    assert (
+        client.post(
+            url + "/approve",
+            headers=owner,
+            json={"decision": "APPROVE", "case_file_sha256": "0" * 64},
+        ).status_code
+        == 403
+    )
+    for route in (base, base + "/stream"):
+        assert client.post(route, json=payload, headers=officer).status_code == 409
+    with pytest.raises(ValueError, match="already exists"):
+        run_investigation("account 2048", case_id="owned")
+    assert get_checkpointed_state("owned") == before
+    assert client.post(base + "/stream", json={}, headers=owner).status_code == 200
+    run_investigation("account 2048", case_id="old")
+    assert client.get(base + "/old", headers=owner).status_code == 404
+    assert client.get(base + "/old", headers=legacy).status_code == 200
+    monkeypatch.setattr(settings, "auth_tokens_json", '{"a":"unknown:one"}')
+    assert client.get(url, headers=owner).status_code == 500
+
+
+def test_atomic_case_creation() -> None:
+    def create(_: int) -> int:
+        return client.post(
+            "/v1/investigations", json={"case_id": "race"}, headers=VALID_BEARER
+        ).status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(create, range(2))) == [200, 409]

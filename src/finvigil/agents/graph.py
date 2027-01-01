@@ -29,6 +29,10 @@ from finvigil.observability import (
 from finvigil.tools.ledger_actions import execute_idempotent_freeze
 
 
+class CaseAlreadyExistsError(ValueError):
+    """A checkpoint already reserves this case ID."""
+
+
 class CaseHashMismatchError(ValueError):
     """Raised when an approval request's case_file_sha256 does not match the checkpointed CaseFile."""
 
@@ -239,6 +243,8 @@ def get_checkpointed_state(
 def run_investigation(
     analyst_query: str,
     *,
+    requested_by: str | None = None,
+    allow_rerun: bool = False,
     account_id: str | None = None,
     case_id: str | None = None,
     as_of_step: int | None = None,
@@ -261,6 +267,7 @@ def run_investigation(
     initial_state: InvestigationState = {
         "case_id": resolved_case_id,
         "account_id": resolved_account_id,
+        "requested_by": requested_by,
         "analyst_query": analyst_query,
         "as_of_step": as_of_step,
         "db_url": db_url,
@@ -277,7 +284,10 @@ def run_investigation(
     }
 
     saver = SqliteLangGraphSaver(checkpoint_file)
-    saver.delete_thread(resolved_case_id)
+    if allow_rerun:
+        saver.delete_thread(resolved_case_id)
+    if not saver.reserve_thread(resolved_case_id):
+        raise CaseAlreadyExistsError(f"Case '{resolved_case_id}' already exists.")
     graph = build_investigation_graph(checkpointer=saver)
     config: RunnableConfig = {"configurable": {"thread_id": resolved_case_id}}
     final_state: InvestigationState = graph.invoke(initial_state, config=config)
