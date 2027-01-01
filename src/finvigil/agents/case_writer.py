@@ -157,7 +157,11 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
 
     def check_summary(text: str) -> NarrativeCheck:
         return check_narrative(
-            text, recommended_action=recommended_action, risk_score=risk_score, cited_tx_ids=cited_txs
+            text,
+            recommended_action=recommended_action,
+            risk_score=risk_score,
+            cited_tx_ids=cited_txs,
+            own_ids=(account_id, case_id),
         )
 
     # Keep the original display fields even if an identifier or name looks like prose.

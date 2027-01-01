@@ -77,11 +77,12 @@ def judge_case_output(
     }
 
     ledger = state.get("ledger_findings") or {}
+    own_ids = (str(state.get("account_id", "")), str(state.get("case_id", "")))
     checks["narratives_safe"] = check_narrative(
         case_file.get("executive_summary", ""), recommended_action=golden["expected_action"],
-        risk_score=actual_score, cited_tx_ids=cited_txs,
+        risk_score=actual_score, cited_tx_ids=cited_txs, own_ids=own_ids,
     ).ok and check_narrative(
-        ledger.get("analyst_narrative", ""), cited_tx_ids=ledger.get("tx_ids", [])
+        ledger.get("analyst_narrative", ""), cited_tx_ids=ledger.get("tx_ids", []), own_ids=own_ids
     ).ok
     passed = all(checks.values())
     return {

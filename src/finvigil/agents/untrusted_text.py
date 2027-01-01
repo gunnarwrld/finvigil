@@ -73,7 +73,8 @@ def detect(fields: dict[str, str]) -> list[Evidence]:
     previous = ""
     previous_key = ""
     for key, raw in fields.items():
-        text = _clean(raw)
+        # Ledger memos arrive with escaped angle brackets from the SQL guard.
+        text = _clean(html.unescape(raw))
         matched = _matches(text)
         if matched:
             hits.append(Evidence(key, "possible instruction"))

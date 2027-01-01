@@ -162,7 +162,9 @@ def ledger_analyst_node(state: InvestigationState) -> dict[str, Any]:
         span.set_attribute("finvigil.tx_count", len(tx_rows))
         span.set_attribute("finvigil.prompt_injection_detected", bool(injection_hits))
 
-        check = check_narrative(llm_resp.content, cited_tx_ids=tx_ids)
+        check = check_narrative(
+            llm_resp.content, cited_tx_ids=tx_ids, own_ids=(account_id, case_id)
+        )
         findings = {
             "account": account_row,
             "alerts": alert_rows,

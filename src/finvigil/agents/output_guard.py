@@ -25,6 +25,7 @@ def check_narrative(
     text: str,
     *,
     cited_tx_ids: Collection[str],
+    own_ids: Collection[str] = (),
     recommended_action: str | None = None,
     risk_score: float | None = None,
 ) -> NarrativeCheck:
@@ -36,7 +37,8 @@ def check_narrative(
     clean = normalise(text)
     if _LINK.search(clean):
         reasons.append("link_or_markup")
-    allowed = {tx.casefold() for tx in cited_tx_ids}
+    # Java accounts have UUIDs, so the account and case of this run may look like transactions.
+    allowed = {known.casefold() for known in (*cited_tx_ids, *own_ids)}
     if any(tx not in allowed for tx in _TX.findall(clean)):
         reasons.append("unknown_transaction")
     if recommended_action is not None:
