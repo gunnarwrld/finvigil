@@ -118,17 +118,25 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
             f"{alert['alert_summary']} Related policy {policy_id}: "
             f"{_policy_quote(policy_id, corpus, facts)}"
         )
-    for driver in risk.get("top_risk_drivers", []):
-        key_findings.append(f"Quantitative driver ({model_version}): {driver}")
+    method = risk.get("explanation_method", "unavailable")
+    reasons = risk.get("reason_codes", [])
+    indicators = risk.get("rule_indicators", [])
+    if method == "unavailable":
+        key_findings.append("Model explanation unavailable for this score.")
+    elif not reasons:
+        key_findings.append("No positive model contribution exceeded 0.05 log-odds.")
+    for reason in reasons:
+        key_findings.append(
+            f"Model driver ({model_version}, {reason['contribution']:+.2f} log-odds): "
+            f"{reason['text']}"
+        )
+    for indicator in indicators:
+        key_findings.append(f"Rule indicator (not a model driver): {indicator}")
     if prompt_injection_detected:
         key_findings.append(
             "SECURITY WARNING: Possible prompt injection in ledger text. Scoring is deterministic."
         )
         key_findings.extend(injection_evidence)
-    if not key_findings:
-        key_findings.append(
-            f"Ledger activity on account {account_id} is consistent with normal baseline behavior."
-        )
 
     inbound_eur = float(ledger_findings.get("inbound_total_eur", 0.0))
     outbound_eur = float(ledger_findings.get("outbound_total_eur", 0.0))
@@ -234,6 +242,9 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
             case_file_sha256="0" * 64,  # Excluded from the digest of the validated fields.
             llm_model_used=llm_resp.model_used,
             budget_exhausted_warning=updated_budget.exhausted_reason,
+            explanation_method=method,
+            reason_codes=reasons,
+            rule_indicators=indicators,
             narrative_guard_passed=check.ok,
             narrative_guard_reasons=check.reasons,
             claims=checked_claims,

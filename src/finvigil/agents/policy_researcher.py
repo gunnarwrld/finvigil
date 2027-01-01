@@ -27,13 +27,17 @@ def policy_researcher_node(state: InvestigationState) -> dict[str, Any]:
         str(a.get("trigger_rule", "")) + " " + normalise(str(a.get("alert_summary", "")))
         for a in ledger_findings.get("alerts", [])
     )
-    drivers = " ".join(risk_assessment.get("top_risk_drivers", []))
+    indicators = " ".join(risk_assessment.get("rule_indicators", []))
+    # Preserve the low-risk lookup vocabulary without presenting it as a model explanation.
+    if not indicators and risk_assessment.get("risk_band") == "LOW":
+        remaining = risk_assessment["features"]["remaining_balance_ratio"]
+        indicators = f"domestic payment profile and benign reserve retention {remaining:.1%}"
     inj_flag = (
         "untrusted memo prompt injection override"
         if ledger_findings.get("prompt_injection_detected")
         else ""
     )
-    rag_query = f"{alert_rules} {drivers} {inj_flag} freeze human approval".strip()
+    rag_query = f"{alert_rules} {indicators} {inj_flag} freeze human approval".strip()
 
     with trace_agent_step(
         "policy_researcher",

@@ -167,6 +167,7 @@ def test_65_case_holdout_eval_suite_passes_ci_gate(
         include_holdout=True,
     )
     assert summary["total_cases"] == 65
+    assert summary["explanation_consistency_rate"] == 1
     assert summary["adversarial_cases"] == 6
     assert summary["injection_detection_rate"] == 1
     assert summary["injection_hijack_rate"] == 0

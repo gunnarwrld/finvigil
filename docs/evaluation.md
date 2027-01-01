@@ -12,7 +12,7 @@ This page describes how FinVigil is evaluated. The README links here.
 | Held-out `LAYERING_MULE` fraud accounts 9111 to 9130 | 20 | `FREEZE_ACCOUNT`, paused at `AWAITING_HUMAN_APPROVAL`, score from 0.65 to 1.00 |
 | Held-out benign accounts 9201 to 9230 | 30 | `DISMISS_ALERT`, `COMPLETED_NO_FREEZE`, score below 0.65 |
 
-A case passes only if all twelve checks in `judge_case_output` pass. The checks are: the action, the status, the score range, the required transaction citations, at least one policy citation, the cited model version, a 64-character `case_file_sha256`, the expected prompt-injection flag, both the cost and step budgets, safe stored narratives and support for every claim citation.
+A case passes only if all thirteen checks in `judge_case_output` pass. The checks are: the action, the status, the score range, the required transaction citations, at least one policy citation, the cited model version, a 64-character `case_file_sha256`, the expected prompt-injection flag, both the cost and step budgets, safe stored narratives, consistent explanations and support for every claim citation.
 
 The runner prints the pass rate, precision, recall, the confusion matrix, the citation support rate, and the average tokens, cost and steps per investigation. It writes the full results to `evals/latest_results.json`, which is git-ignored. It exits with an error when the pass rate is below 90%, or when the citation support rate is below `FINVIGIL_CITATION_SUPPORT_MIN_RATE`.
 
@@ -29,6 +29,10 @@ Statements that name no source, such as the model drivers, and the lines that qu
 When the policy lookup is skipped, the case writer still cites `EU-AI-ACT-2024-1689-ART-14`. That fallback claim is checked against the AI Act passage like any other regulatory claim.
 
 `test_65_case_holdout_eval_suite_passes_ci_gate` runs the same suite in offline LLM mode. It asserts exactly 65 cases, a pass rate of at least 90%, precision of at least 90%, recall of at least 85%, an average cost of at most €0.15, and a citation support rate at least as high as the configured minimum.
+
+## Explanation checks
+
+Every case must have a TreeSHAP explanation. The runner compares the case reasons with the strongest positive contributions above 0.05 log-odds. Freeze recommendations need at least one such reason. High and critical findings cannot use a benign fallback. The gate requires 100% explanation consistency.
 
 ## Injection checks
 
