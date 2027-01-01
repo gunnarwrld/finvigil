@@ -166,3 +166,5 @@ def test_60_case_holdout_eval_suite_passes_ci_gate(
     assert summary["precision"] >= 0.90
     assert summary["recall"] >= 0.85
     assert summary["avg_cost_eur_per_investigation"] <= 0.15
+    assert "citation_support_rate" in summary
+    assert summary["citation_support_rate"] >= settings.citation_support_min_rate

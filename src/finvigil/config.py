@@ -109,6 +109,15 @@ class Settings(BaseSettings):
     risk_model_version: str = "xgb-paysim-v2.0.0"
     freeze_risk_threshold: float = 0.65
     mlflow_tracking_uri: str = "http://localhost:5000"
+    citation_support_min_rate: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Minimum share of case-file claims that must be supported. "
+            "The eval runner fails below this rate."
+        ),
+    )
 
     @property
     def effective_readonly_url(self) -> str:

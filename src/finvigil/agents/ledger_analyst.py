@@ -1,7 +1,5 @@
 """Ledger Analyst sub-agent executing guarded read-only SQL and DeepSeek/Qwen analysis."""
 
-# ruff: noqa: S608
-
 from __future__ import annotations
 
 import json
@@ -71,37 +69,49 @@ def ledger_analyst_node(state: InvestigationState) -> dict[str, Any]:
         account_id=account_id,
         step_number=budget.steps_used + 1,
     ) as span:
+        acct_params = {"account_id": account_id}
         acct_sql = (
             "SELECT account_id, holder_name, account_type, country_code, kyc_tier, "
             "account_age_days, status, balance_cents, balance_eur, flagged_reason "
-            f"FROM accounts WHERE account_id = '{account_id}'"
+            "FROM accounts WHERE account_id = :account_id"
         )
         alerts_sql = (
             "SELECT alert_id, trigger_rule, severity, alert_summary "
-            f"FROM aml_alerts WHERE account_id = '{account_id}' ORDER BY alert_id ASC"
+            "FROM aml_alerts WHERE account_id = :account_id ORDER BY alert_id ASC"
         )
-        step_clause = f"AND step_hour <= {int(as_of_step)} " if as_of_step is not None else ""
-        tx_sql = (
-            "SELECT tx_id, step_hour, tx_type, amount_cents, amount_eur, sender_account_id, "
-            "sender_old_balance_cents, sender_new_balance_cents, receiver_account_id, "
-            "counterparty_country, channel, memo, is_flagged_aml "
-            "FROM transactions "
-            f"WHERE (sender_account_id = '{account_id}' OR receiver_account_id = '{account_id}') "
-            f"{step_clause}"
-            "ORDER BY step_hour ASC, tx_id ASC"
-        )
+        tx_params: dict[str, Any] = {"account_id": account_id}
+        if as_of_step is None:
+            tx_sql = (
+                "SELECT tx_id, step_hour, tx_type, amount_cents, amount_eur, sender_account_id, "
+                "sender_old_balance_cents, sender_new_balance_cents, receiver_account_id, "
+                "counterparty_country, channel, memo, is_flagged_aml "
+                "FROM transactions "
+                "WHERE (sender_account_id = :account_id OR receiver_account_id = :account_id) "
+                "ORDER BY step_hour ASC, tx_id ASC"
+            )
+        else:
+            tx_params["as_of_step"] = int(as_of_step)
+            tx_sql = (
+                "SELECT tx_id, step_hour, tx_type, amount_cents, amount_eur, sender_account_id, "
+                "sender_old_balance_cents, sender_new_balance_cents, receiver_account_id, "
+                "counterparty_country, channel, memo, is_flagged_aml "
+                "FROM transactions "
+                "WHERE (sender_account_id = :account_id OR receiver_account_id = :account_id) "
+                "AND step_hour <= :as_of_step "
+                "ORDER BY step_hour ASC, tx_id ASC"
+            )
 
-        acct_res = execute_guarded_sql(acct_sql, db_url=db_url)
+        acct_res = execute_guarded_sql(acct_sql, db_url=db_url, params=acct_params)
         if not acct_res["rows"] and settings.ledger_source == "java_ledger_api":
             view = JavaLedgerReadOnlyClient().fetch_account_view(account_id)
             sync_account_view_into_finvigil(view, target_db_url=db_url)
-            acct_res = execute_guarded_sql(acct_sql, db_url=db_url)
+            acct_res = execute_guarded_sql(acct_sql, db_url=db_url, params=acct_params)
         elif not acct_res["rows"] and settings.ledger_source == "java_postgres":
             sync_from_java_ledger_postgres(target_db_url=db_url)
-            acct_res = execute_guarded_sql(acct_sql, db_url=db_url)
+            acct_res = execute_guarded_sql(acct_sql, db_url=db_url, params=acct_params)
 
-        alerts_res = execute_guarded_sql(alerts_sql, db_url=db_url)
-        tx_res = execute_guarded_sql(tx_sql, db_url=db_url)
+        alerts_res = execute_guarded_sql(alerts_sql, db_url=db_url, params=acct_params)
+        tx_res = execute_guarded_sql(tx_sql, db_url=db_url, params=tx_params)
 
         if not acct_res["rows"]:
             raise ValueError(f"Account '{account_id}' does not exist in the ledger.")
@@ -171,9 +181,9 @@ def ledger_analyst_node(state: InvestigationState) -> dict[str, Any]:
             "injection_evidence": injection_hits,
             "analyst_narrative": llm_resp.content,
             "executed_queries": [
-                acct_res["safe_sql"],
-                alerts_sql,
-                tx_res["safe_sql"],
+                {"sql": acct_res["safe_sql"], "params": dict(acct_res["params"])},
+                {"sql": alerts_res["safe_sql"], "params": dict(alerts_res["params"])},
+                {"sql": tx_res["safe_sql"], "params": dict(tx_res["params"])},
             ],
         }
 

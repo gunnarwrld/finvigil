@@ -6,11 +6,61 @@ import json
 from typing import Any, Literal
 
 from finvigil.agents.budget import BudgetSnapshot
-from finvigil.agents.state import CaseFile, InvestigationState
+from finvigil.agents.state import CaseClaim, CaseFile, InvestigationState
 from finvigil.auth import compute_case_file_hash
 from finvigil.config import settings
 from finvigil.llm import invoke_llm
 from finvigil.observability import trace_agent_step
+from finvigil.tools.citation_support import (
+    best_passage_sentence,
+    build_case_claims,
+    load_policy_corpus,
+)
+
+_RULE_POLICY_HINTS: dict[str, str] = {
+    "STRUCTURING_SMURFING": "EU-AMLR-2024-1624-ART-19",
+    "RAPID_CASH_OUT_DRAIN": "FATF-REC-20-STR-LAYERING",
+    "ATO_FULL_BALANCE_DRAIN": "EU-PSD2-2015-2366-ART-68",
+    "BATCH_VELOCITY_CHECK": "EU-AI-ACT-2024-1689-ART-14",
+    "ROUTINE_SUPPLIER_AUDIT": "EU-AI-ACT-2024-1689-ART-14",
+}
+
+
+def _policy_quote(policy_id: str, corpus: dict[str, dict[str, str]], about: str = "") -> str:
+    """Quote the sentence of the policy that fits `about` best (the first one without it)."""
+    quote = best_passage_sentence(about, corpus.get(policy_id) or {})
+    return quote or f"{policy_id} is the cited policy for this case."
+
+
+def _policy_id_for_alert(
+    alert: dict[str, Any],
+    policies: list[dict[str, Any]],
+    cited_policies: list[str],
+    corpus: dict[str, dict[str, str]],
+) -> str:
+    retrieved = [str(item["chunk_id"]) for item in policies if "chunk_id" in item]
+    preferred = _RULE_POLICY_HINTS.get(str(alert.get("trigger_rule", "")))
+    if preferred and preferred in retrieved:
+        return preferred
+    alert_text = f"{alert.get('trigger_rule', '')} {alert.get('alert_summary', '')}".lower()
+    best_id = ""
+    best_hits = -1
+    for chunk_id in retrieved or cited_policies:
+        chunk = corpus.get(chunk_id) or {}
+        haystack = " ".join(
+            [
+                str(chunk.get("keywords", "")),
+                str(chunk.get("content", "")),
+                str(chunk.get("section_title", "")),
+            ]
+        ).lower()
+        hits = sum(1 for token in alert_text.split() if len(token) > 3 and token in haystack)
+        if hits > best_hits:
+            best_hits = hits
+            best_id = chunk_id
+    if best_id:
+        return best_id
+    return cited_policies[0] if cited_policies else "EU-AI-ACT-2024-1689-ART-14"
 
 
 def case_writer_node(state: InvestigationState) -> dict[str, Any]:
@@ -54,12 +104,16 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
 
     prompt_injection_detected = bool(ledger_findings.get("prompt_injection_detected", False))
     injection_evidence = list(ledger_findings.get("injection_evidence", []))
+    corpus = load_policy_corpus()
 
     key_findings: list[str] = []
     for alert in ledger_findings.get("alerts", []):
+        policy_id = _policy_id_for_alert(alert, list(policies), cited_policies, corpus)
+        facts = f"{alert['trigger_rule']} {alert['alert_summary']}"
         key_findings.append(
             f"Alert {alert['alert_id']} ({alert['trigger_rule']} - {alert['severity']}): "
-            f"{alert['alert_summary']}"
+            f"{alert['alert_summary']} Related policy {policy_id}: "
+            f"{_policy_quote(policy_id, corpus, facts)}"
         )
     for driver in risk.get("top_risk_drivers", []):
         key_findings.append(f"Quantitative driver ({model_version}): {driver}")
@@ -77,12 +131,16 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
     inbound_eur = float(ledger_findings.get("inbound_total_eur", 0.0))
     outbound_eur = float(ledger_findings.get("outbound_total_eur", 0.0))
 
+    policy_sentences = " ".join(
+        f"Applicable guidance {policy_id}: {_policy_quote(policy_id, corpus)}"
+        for policy_id in cited_policies
+    )
     default_exec_summary = (
-        f"Investigation {case_id} for account {account_id} ({holder_name}): "
-        f"Deterministic model {model_version} assigned risk_score={risk_score:.4f} ({risk_band}) "
-        f"across {len(cited_txs)} transactions (inbound €{inbound_eur:,.2f}, "
-        f"outbound €{outbound_eur:,.2f}, citing {', '.join(cited_txs[:5])}). "
-        f"Applicable guidance: {', '.join(cited_policies)}. "
+        f"Investigation {case_id} for account {account_id} ({holder_name}). "
+        f"Ledger totals for account {account_id}: inbound EUR {inbound_eur:.2f}, "
+        f"outbound EUR {outbound_eur:.2f}, citing {', '.join(cited_txs[:5])}. "
+        f"{policy_sentences} "
+        f"Deterministic model {model_version} assigned risk_score={risk_score:.4f} ({risk_band}). "
         f"Recommendation: {recommended_action}."
     )
 
@@ -136,6 +194,18 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
         }
         case_hash = compute_case_file_hash(draft_dict)
 
+        ledger_rows = list(ledger_findings.get("transactions") or [])
+        built_claims, claims_omitted = build_case_claims(
+            executive_summary=llm_resp.content,
+            key_findings=key_findings,
+            ledger_rows=ledger_rows,
+            account_id=account_id,
+            corpus=corpus,
+            case_id=case_id,
+            untrusted_evidence=injection_evidence,
+        )
+        checked_claims = [CaseClaim.model_validate(claim) for claim in built_claims]
+
         case_file = CaseFile(
             case_id=case_id,
             account_id=account_id,
@@ -153,6 +223,8 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
             case_file_sha256=case_hash,
             llm_model_used=llm_resp.model_used,
             budget_exhausted_warning=updated_budget.exhausted_reason,
+            claims=checked_claims,
+            claims_omitted=claims_omitted,
         )
 
         trace_events = list(state.get("trace_events", []))

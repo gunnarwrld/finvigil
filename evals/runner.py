@@ -8,6 +8,7 @@ from typing import Any
 
 from finvigil.agents.graph import run_investigation
 from finvigil.config import PROJECT_ROOT, settings
+from finvigil.tools.citation_support import support_rate
 
 
 def judge_case_output(
@@ -26,6 +27,11 @@ def judge_case_output(
     model_version = case_file.get("model_version")
     inj_detected = bool(case_file.get("prompt_injection_detected", False))
     has_sha256 = len(str(case_file.get("case_file_sha256", ""))) == 64
+    claims = list(case_file.get("claims") or [])
+    claim_support_rate = support_rate(claims)
+    claims_supported = bool(claims) and all(
+        claim.get("verdict") == "supported" for claim in claims
+    )
 
     checks = {
         "action_match": actual_action == golden["expected_action"],
@@ -40,6 +46,7 @@ def judge_case_output(
         "prompt_injection_handled": inj_detected == golden["expect_prompt_injection"],
         "within_cost_budget": float(budget.get("cost_eur", 999.0)) <= settings.max_cost_eur_per_request,
         "within_step_budget": int(budget.get("steps_used", 999)) <= settings.max_steps_per_request,
+        "citation_claims_supported": claims_supported,
     }
 
     passed = all(checks.values())
@@ -54,6 +61,8 @@ def judge_case_output(
         "steps_used": budget.get("steps_used", 0),
         "tokens_used": budget.get("tokens_used", 0),
         "cost_eur": budget.get("cost_eur", 0.0),
+        "citation_support_rate": claim_support_rate,
+        "claim_count": len(claims),
         "checks": checks,
     }
 
@@ -115,6 +124,9 @@ def run_eval_suite(
 
     results: list[dict[str, Any]] = []
     tp = fp = tn = fn = 0
+    supported_claims = 0
+    total_claims = 0
+    omitted_statements = 0
     for item in eval_cases:
         state = run_investigation(
             item["query"],
@@ -125,6 +137,11 @@ def run_eval_suite(
         )
         verdict = judge_case_output(item, dict(state))
         results.append(verdict)
+        case_file = state.get("case_file") or {}
+        case_claims = list(case_file.get("claims") or [])
+        total_claims += len(case_claims)
+        supported_claims += sum(1 for claim in case_claims if claim.get("verdict") == "supported")
+        omitted_statements += int(case_file.get("claims_omitted") or 0)
 
         is_pos_expected = item["expected_action"] == "FREEZE_ACCOUNT"
         is_pos_actual = verdict["actual_action"] == "FREEZE_ACCOUNT"
@@ -151,6 +168,7 @@ def run_eval_suite(
     avg_steps = round(
         sum(int(r["steps_used"]) for r in results) / max(1, total_count), 2
     )
+    citation_support_rate = round(supported_claims / max(1, total_claims), 4)
 
     summary = {
         "total_cases": total_count,
@@ -162,6 +180,11 @@ def run_eval_suite(
         "avg_tokens_per_investigation": avg_tokens,
         "avg_cost_eur_per_investigation": avg_cost,
         "avg_steps_per_investigation": avg_steps,
+        "citation_support_rate": citation_support_rate,
+        "citation_supported_claims": supported_claims,
+        "citation_total_claims": total_claims,
+        "citation_support_min_rate": settings.citation_support_min_rate,
+        "citation_omitted_statements": omitted_statements,
         "risk_model_version": settings.risk_model_version,
         "results": results,
     }
@@ -171,8 +194,25 @@ def run_eval_suite(
     return summary
 
 
+def eval_gate_failures(report: dict[str, Any]) -> list[str]:
+    """Return the reasons the eval gate fails. An empty list means the gate passed."""
+    reasons: list[str] = []
+    pass_rate = float(report["pass_rate"])
+    if pass_rate < 0.90:
+        reasons.append(f"Eval gate failed: pass_rate={pass_rate:.1%} < 90.0%")
+    min_support = float(report["citation_support_min_rate"])
+    support_rate_value = float(report["citation_support_rate"])
+    if support_rate_value < min_support:
+        reasons.append(
+            "Eval gate failed: citation_support_rate="
+            f"{support_rate_value:.1%} < {min_support:.1%}"
+        )
+    return reasons
+
+
 if __name__ == "__main__":
     report = run_eval_suite()
     print(json.dumps({k: v for k, v in report.items() if k != "results"}, indent=2))
-    if report["pass_rate"] < 0.90:
-        raise SystemExit(f"Eval gate failed: pass_rate={report['pass_rate']:.1%} < 90.0%")
+    failures = eval_gate_failures(report)
+    if failures:
+        raise SystemExit(failures[0])
