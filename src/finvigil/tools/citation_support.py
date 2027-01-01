@@ -247,6 +247,7 @@ def _check_regulatory(
     corpus: dict[str, dict[str, str]],
     ledger_rows: list[dict[str, Any]],
     account_id: str,
+    flow_totals: tuple[float, float] | None = None,
 ) -> ClaimSupport:
     if not cites:
         return ClaimSupport("mis_cited", 0.0)
@@ -272,7 +273,9 @@ def _check_regulatory(
     if cited_score < _TOPIC_OVERLAP_MIN:
         return ClaimSupport("mis_cited", cited_score)
 
-    inbound, outbound = ledger_flow_totals(ledger_rows, account_id)
+    inbound, outbound = (
+        flow_totals if flow_totals is not None else ledger_flow_totals(ledger_rows, account_id)
+    )
     case_amounts = [inbound, outbound]
     for row in ledger_rows:
         amount = _row_amount(row)
@@ -303,6 +306,7 @@ def _check_ledger_fact(
     cites: list[str],
     ledger_rows: list[dict[str, Any]],
     account_id: str,
+    flow_totals: tuple[float, float] | None = None,
 ) -> ClaimSupport:
     if not cites:
         return ClaimSupport("mis_cited", 0.0)
@@ -315,7 +319,9 @@ def _check_ledger_fact(
         matched_rows.append(row)
 
     score = _overlap_score(text, " ".join(_ledger_row_text(row) for row in matched_rows))
-    inbound, outbound = ledger_flow_totals(ledger_rows, account_id)
+    inbound, outbound = (
+        flow_totals if flow_totals is not None else ledger_flow_totals(ledger_rows, account_id)
+    )
     row_amounts = [amount for row in matched_rows if (amount := _row_amount(row)) is not None]
     for amount in _amount_values(text):
         if not _amount_allowed(amount, [inbound, outbound, *row_amounts]):
@@ -341,6 +347,7 @@ def check_claim_support(
     corpus: dict[str, dict[str, str]],
     ledger_rows: list[dict[str, Any]],
     account_id: str = "",
+    flow_totals: tuple[float, float] | None = None,
 ) -> ClaimSupport:
     """Return a deterministic support verdict for one claim.
 
@@ -348,9 +355,9 @@ def check_claim_support(
     are checked against ledger rows. This is lexical overlap only.
     """
     if kind == "regulatory":
-        return _check_regulatory(text, cites, corpus, ledger_rows, account_id)
+        return _check_regulatory(text, cites, corpus, ledger_rows, account_id, flow_totals)
     if kind == "ledger_fact":
-        return _check_ledger_fact(text, cites, ledger_rows, account_id)
+        return _check_ledger_fact(text, cites, ledger_rows, account_id, flow_totals)
     raise ValueError(f"Unknown claim kind: {kind}")
 
 
@@ -369,6 +376,7 @@ def _claims_from_statement(
     ledger_rows: list[dict[str, Any]],
     account_id: str,
     case_id: str,
+    flow_totals: tuple[float, float] | None = None,
 ) -> list[dict[str, Any]]:
     claims: list[dict[str, Any]] = []
     policy_ids = [item for item in named_policy_ids(text) if item != case_id]
@@ -381,6 +389,7 @@ def _claims_from_statement(
             corpus=corpus,
             ledger_rows=ledger_rows,
             account_id=account_id,
+            flow_totals=flow_totals,
         )
         claims.append(
             {
@@ -399,6 +408,7 @@ def _claims_from_statement(
             corpus=corpus,
             ledger_rows=ledger_rows,
             account_id=account_id,
+            flow_totals=flow_totals,
         )
         claims.append(
             {
@@ -421,6 +431,7 @@ def build_case_claims(
     corpus: dict[str, dict[str, str]] | None = None,
     case_id: str = "",
     untrusted_evidence: Sequence[str] = (),
+    flow_totals: tuple[float, float] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Build claims from the case-file summary and findings, then check each one.
 
@@ -444,6 +455,7 @@ def build_case_claims(
                 ledger_rows=ledger_rows,
                 account_id=account_id,
                 case_id=case_id,
+                flow_totals=flow_totals,
             )
         )
         omitted += not found

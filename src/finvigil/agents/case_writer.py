@@ -28,6 +28,18 @@ _RULE_POLICY_HINTS: dict[str, str] = {
 }
 
 
+MAX_CASE_CITED_TXS = 50
+
+
+def _bound_transaction_ids(tx_ids: list[str], limit: int = MAX_CASE_CITED_TXS) -> list[str]:
+    """Keep case-file and prompt transaction ID lists bounded while preserving earliest and latest entries."""
+    if len(tx_ids) <= limit:
+        return tx_ids
+    head = limit // 2
+    tail = limit - head
+    return tx_ids[:head] + tx_ids[-tail:]
+
+
 def _policy_quote(policy_id: str, corpus: dict[str, dict[str, str]], about: str = "") -> str:
     """Quote the sentence of the policy that fits `about` best (the first one without it)."""
     quote = best_passage_sentence(about, corpus.get(policy_id) or {})
@@ -83,12 +95,15 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
     risk_band: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"] = risk.get("risk_band", "LOW")
     model_version = str(risk.get("model_version", settings.risk_model_version))
 
-    cited_txs = list(
+    all_cited_txs = list(
         risk.get("cited_transaction_ids")
         or ledger_findings.get("tx_ids")
         or [f"TX-{account_id}-NONE"]
     )
-    cited_txs = [ledger_id(tx) for tx in cited_txs]
+    all_cited_txs = [ledger_id(tx) for tx in all_cited_txs]
+    total_tx_count = int(ledger_findings.get("tx_count", len(all_cited_txs)))
+    cited_txs = _bound_transaction_ids(all_cited_txs, MAX_CASE_CITED_TXS)
+    cited_txs_truncated = len(all_cited_txs) > len(cited_txs) or total_tx_count > len(cited_txs)
     cited_policies = [str(p["chunk_id"]) for p in policies if "chunk_id" in p]
     if not cited_policies:
         cited_policies = ["EU-AI-ACT-2024-1689-ART-14"]
@@ -132,6 +147,11 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
         )
     for indicator in indicators:
         key_findings.append(f"Rule indicator (not a model driver): {indicator}")
+    if cited_txs_truncated:
+        key_findings.append(
+            f"Showing {len(cited_txs)} of {total_tx_count} eligible transactions in the case "
+            f"citation list; totals and memo checks cover all {total_tx_count} transactions."
+        )
     if prompt_injection_detected:
         key_findings.append(
             "SECURITY WARNING: Possible prompt injection in ledger text. Scoring is deterministic."
@@ -160,7 +180,7 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
             text,
             recommended_action=recommended_action,
             risk_score=risk_score,
-            cited_tx_ids=cited_txs,
+            cited_tx_ids=all_cited_txs,
             own_ids=(account_id, case_id),
         )
 
@@ -198,6 +218,8 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
                     "risk_band": risk_band,
                     "model_version": model_version,
                     "cited_transaction_ids": cited_txs,
+                    "total_transaction_count": total_tx_count,
+                    "cited_transactions_truncated": cited_txs_truncated,
                     "cited_policy_ids": cited_policies,
                     "recommended_action": recommended_action,
                     "key_findings": [spotlight(f, "key_findings") for f in key_findings],
@@ -218,6 +240,11 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
         check = check_summary(llm_resp.content)
         summary = llm_resp.content if check.ok else default_exec_summary
         ledger_rows = list(ledger_findings.get("transactions") or [])
+        flow_totals = (
+            (inbound_eur, outbound_eur)
+            if ledger_findings.get("transactions_truncated")
+            else None
+        )
         built_claims, claims_omitted = build_case_claims(
             executive_summary=summary,
             key_findings=key_findings,
@@ -226,6 +253,7 @@ def case_writer_node(state: InvestigationState) -> dict[str, Any]:
             corpus=corpus,
             case_id=case_id,
             untrusted_evidence=injection_evidence,
+            flow_totals=flow_totals,
         )
         checked_claims = [CaseClaim.model_validate(claim) for claim in built_claims]
 
